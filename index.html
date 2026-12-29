@@ -489,16 +489,17 @@
           timeLimit: 90,
           tileMap: {
             platforms: [
-              [0, 478, 960, 62, -1], [116, 390, 168, 18, 0],
-              [332, 322, 158, 18, 1], [540, 385, 155, 18, 0],
+              [0, 478, 500, 62, -1], [750, 478, 210, 62, -1],
+              [116, 390, 168, 18, 0],
               [738, 300, 150, 18, 1]
             ],
-            crackedWalls: [[430, 438, 30, 40]]
+            crackedWalls: [[340, 280, 30, 198]]
           },
-          targets: [[410, 278]],
-          allowedSpells: [0, 1, 2],
+          targets: [[820, 450]],
+          allowedSpells: [0, 2],
+          targetBarrier: { hazardIndex: 0, bypassSpell: 2 },
           portal: [874, 416],
-          hazards: [[600, 456, 46, 22, 1]]
+          hazards: [[500, 478, 250, 62, -1]]
         },
         {
           name: "THE ASHEN GALLERY",
@@ -673,7 +674,7 @@
         }
 
         getHazardColliders(bounds, realm) {
-          return this.query(bounds, "hazard", collider => collider.phase === realm);
+          return this.query(bounds, "hazard", collider => collider.phase === -1 || collider.phase === realm);
         }
 
         tileBounds(tile) {
@@ -685,16 +686,32 @@
           return this.hazards.findIndex(hazard => hazard.active && overlaps(bounds, hazard));
         }
 
+        isSpellBlockedByWall(start, end, targetTile) {
+          const targetBounds = this.tileBounds(targetTile);
+          const distance = Math.hypot(end.x - start.x, end.y - start.y);
+          const steps = Math.ceil(distance / 10);
+          for (const wall of this.walls) {
+            if (!wall.active || overlaps(targetBounds, wall)) continue;
+            for (let step = 1; step < steps; step++) {
+              const progress = step / steps;
+              const x = start.x + (end.x - start.x) * progress;
+              const y = start.y + (end.y - start.y) * progress;
+              if (x >= wall.x && x <= wall.x + wall.w && y >= wall.y && y <= wall.y + wall.h) return true;
+            }
+          }
+          return false;
+        }
+
         bridgeHazard(index, tile) {
           const hazard = this.hazards[index];
           if (!hazard || !hazard.active) return false;
           hazard.active = false;
           this.mutateTile(tile.x, tile.y, "raise-bridge", cell => { cell.bridged = true; });
           const bridge = this.addCollider({
-            x: tile.x * TILE_SIZE,
-            y: hazard.y - 4,
-            w: TILE_SIZE,
-            h: 10,
+            x: hazard.x,
+            y: hazard.phase === -1 ? hazard.y : hazard.y - 4,
+            w: hazard.w,
+            h: hazard.phase === -1 ? 12 : 10,
             kind: "bridge",
             solid: true
           });
@@ -941,14 +958,22 @@
           h: TILE_SIZE
         };
         const stage = levels[level];
-        const energizedTargets = terrain.energizeTargetsAt(targetTile);
+        const start = { x: player.x + player.w / 2, y: player.y + player.h / 2 };
+        const targetCenter = tileCenter(targetTile.x, targetTile.y);
+        const barrier = stage.targetBarrier;
+        const barrierHazard = barrier && terrain.hazards[barrier.hazardIndex];
+        const blockedByHazard = barrierHazard && barrierHazard.active &&
+          start.x < barrierHazard.x && targetCenter.x > barrierHazard.x + barrierHazard.w &&
+          bolt.stance !== barrier.bypassSpell;
+        const blocked = terrain.isSpellBlockedByWall(start, targetCenter, targetTile) || blockedByHazard;
+        const energizedTargets = blocked ? [] : terrain.energizeTargetsAt(targetTile);
         let activated = energizedTargets.length > 0;
         let terrainAlterations = 0;
         if (activated) {
           for (const target of energizedTargets) burst(target.x, target.y, spell.color, 16);
           soundFX.play("activate");
         }
-        if (bolt.stance === 0) {
+        if (!blocked && bolt.stance === 0) {
           const hazardIndex = terrain.hazards.findIndex(hazard => hazard.active && overlaps(targetBounds, hazard));
           if (hazardIndex >= 0) {
             const bridged = terrain.bridgeHazard(hazardIndex, targetTile);
@@ -968,7 +993,7 @@
               burst(x + w / 2, y + h / 2, spell.color, 22);
             }
           }
-        } else if (bolt.stance === 1) {
+        } else if (!blocked && bolt.stance === 1) {
           terrain.hazards.forEach((hazard, index) => {
             if (hazard.active && overlaps(targetBounds, hazard) && terrain.freezeHazard(index, 4)) {
               terrainAlterations++;
@@ -976,9 +1001,8 @@
             }
           });
           if (activated) soundFX.play("activate");
-        } else {
-          const oldPosition = { x: player.x + player.w / 2, y: player.y + player.h / 2 };
-          const runePosition = terrain.swapRune(targetTile, oldPosition);
+        } else if (!blocked) {
+          const runePosition = terrain.swapRune(targetTile, start);
           if (runePosition) {
             terrainAlterations++;
             activated = true;
@@ -988,7 +1012,7 @@
             player.vy = 0;
             player.grounded = false;
             player.syncTiles(input.mouse);
-            burst(oldPosition.x, oldPosition.y, spell.color, 24);
+            burst(start.x, start.y, spell.color, 24);
             burst(runePosition[0], runePosition[1], spell.color, 24);
             soundFX.play("activate");
           }
@@ -1140,7 +1164,7 @@
           stage.hazards.forEach((hazard, index) => {
             if (terrain.bridges.has(index)) this.drawBridge(hazard);
             else if (terrain.frozenHazards.has(index)) this.drawFrozenHazard(hazard);
-            else if (hazard[4] === realm) this.drawChasm(hazard);
+            else if (hazard[4] === -1 || hazard[4] === realm) this.drawChasm(hazard);
           });
           this.drawBriarVines();
           this.drawPortal(stage.portal);
@@ -1287,14 +1311,15 @@
           }
         }
 
-        drawBridge([x, y, w]) {
-          rect(x - 5, y - 3, w + 10, 11, "#322b30");
-          rect(x - 4, y - 4, w + 8, 4, "#ffc06d");
+        drawBridge([x, y, w, h, phase]) {
+          const deckY = phase === -1 ? y : y - 4;
+          rect(x - 5, deckY, w + 10, 11, "#322b30");
+          rect(x - 4, deckY, w + 8, 4, "#ffc06d");
           for (let plank = x; plank < x + w; plank += 12) {
-            rect(plank, y - 1, 9, 6, "#765843");
-            rect(plank + 1, y, 7, 2, "#c18a56");
+            rect(plank, deckY + 3, 9, 6, "#765843");
+            rect(plank + 1, deckY + 4, 7, 2, "#c18a56");
           }
-          rect(x - 2, y + 6, w + 4, 3, "#211d27");
+          rect(x - 2, deckY + 9, w + 4, 3, "#211d27");
         }
 
         drawFrozenHazard([x, y, w, h]) {
@@ -1411,7 +1436,7 @@
 
         drawHud() {
           const { facingTile } = player;
-          rect(18, 16, 390, 80, "#0b0c16cc");
+          rect(18, 16, 390, 100, "#0b0c16cc");
           text(levels[level].name, 34, 35, 14, "#eadab2", "left");
           text(`SCORE ${score}`, 390, 35, 13, "#f4d77e", "right");
           const targetsReady = terrain.energizedTargetCount === terrain.targets.length;
@@ -1419,6 +1444,7 @@
           text(`TARGETS ${terrain.energizedTargetCount}/${terrain.targets.length}   ·   ${level + 1} / ${levels.length}   ·   ${Math.ceil(stageTimeLeft)}s`, 34, 56, 11, targetsReady ? "#8dffc4" : timerColor, "left");
           const cooldown = player.stanceCooldown > 0 ? `${player.stanceCooldown.toFixed(1)}s` : "READY";
           text(`${SPELLS[selectedSpell].name} · F${facingTile.x + 1},${facingTile.y + 1} · ${cooldown}`, 34, 78, 10, SPELLS[selectedSpell].color, "left");
+          if (level === 0) text("EARTH: BREAK WALL → EARTH BRIDGE OR VOID SWAP", 34, 99, 9, "#d5c6a9", "left");
           rect(778, 16, 164, 52, "#0b0c16cc");
           rect(791, 29, 18, 18, realm === REALM.ember ? "#ff9b59" : "#b9a2ff");
           text(realm === REALM.ember ? "EMBER REALM" : "MOON REALM", 820, 39, 12, "#eee5cf", "left");
