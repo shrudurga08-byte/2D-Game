@@ -54,6 +54,32 @@
       box-shadow: 0 0 0 3px #100e18, 0 0 0 4px #4e4039, 0 22px 65px #000a;
     }
 
+    .sound-toggle {
+      position: absolute;
+      z-index: 2;
+      top: -12px;
+      right: -10px;
+      padding: 6px 9px;
+      border: 1px solid #9a805d;
+      border-radius: 3px;
+      background: #171321;
+      color: #e8d8ae;
+      font: 700 10px/1 "Segoe UI", sans-serif;
+      letter-spacing: .1em;
+      cursor: pointer;
+    }
+
+    .sound-toggle:hover, .sound-toggle:focus-visible {
+      border-color: #e8d8ae;
+      outline: none;
+      box-shadow: 0 0 12px #c5a0ff66;
+    }
+
+    .sound-toggle:disabled {
+      color: #817b83;
+      cursor: not-allowed;
+    }
+
     canvas {
       display: block;
       width: 100%;
@@ -86,6 +112,7 @@
   <main class="game-shell">
     <h1 class="game-title">WIZARD SWITCH</h1>
     <div class="frame">
+      <button id="sound-toggle" class="sound-toggle" type="button" aria-label="Mute sound effects" aria-pressed="false">SFX ON</button>
       <canvas id="game" width="960" height="540" aria-label="Wizard Switch game"></canvas>
     </div>
     <p class="controls"><strong>MOVE</strong> A / D or ← / → &nbsp;·&nbsp; <strong>JUMP</strong> W / ↑ &nbsp;·&nbsp; <strong>CROUCH</strong> S / ↓ &nbsp;·&nbsp; <strong>STANCE</strong> 1–3 / Q / F &nbsp;·&nbsp; <strong>CAST</strong> Space / click &nbsp;·&nbsp; <strong>REALM</strong> E / Shift &nbsp;·&nbsp; <strong>RESTART</strong> R</p>
@@ -122,6 +149,155 @@
         return { x: tileX * TILE_SIZE + TILE_SIZE / 2, y: tileY * TILE_SIZE + TILE_SIZE / 2 };
       }
 
+      class SoundFX {
+        constructor(button) {
+          this.button = button;
+          this.AudioContext = window.AudioContext || window.webkitAudioContext;
+          this.context = null;
+          this.muted = false;
+          this.unavailable = !this.AudioContext;
+          this.resumeFailed = false;
+          this.unlocking = null;
+          button.addEventListener("click", () => this.toggle());
+          this.updateButton();
+        }
+
+        updateButton() {
+          this.button.disabled = this.unavailable;
+          this.button.textContent = this.unavailable ? "SFX N/A" : this.muted ? "SFX OFF" : this.resumeFailed ? "SFX RETRY" : "SFX ON";
+          this.button.setAttribute("aria-pressed", String(this.muted));
+          this.button.setAttribute("aria-label", this.muted ? "Unmute sound effects" : "Mute sound effects");
+          this.button.title = this.unavailable
+            ? "Web Audio is not available in this browser"
+            : this.resumeFailed ? "Audio could not start; click to retry" : this.muted ? "Unmute sound effects" : "Mute sound effects";
+        }
+
+        toggle() {
+          if (this.unavailable) return;
+          this.muted = !this.muted;
+          this.updateButton();
+          if (!this.muted) this.unlock();
+        }
+
+        unlock() {
+          if (this.muted || this.unavailable) return Promise.resolve(false);
+          if (!this.context) {
+            try {
+              this.context = new this.AudioContext();
+            } catch (error) {
+              this.unavailable = true;
+              this.updateButton();
+              return Promise.resolve(false);
+            }
+          }
+          if (this.context.state === "running") return Promise.resolve(true);
+          if (this.unlocking) return this.unlocking;
+          this.unlocking = this.context.resume().then(
+            () => {
+              this.resumeFailed = false;
+              this.updateButton();
+              return true;
+            },
+            () => {
+              this.resumeFailed = true;
+              this.updateButton();
+              return false;
+            }
+          ).then(result => {
+            this.unlocking = null;
+            return result;
+          });
+          return this.unlocking;
+        }
+
+        play(name, value = 0) {
+          if (this.muted || this.unavailable) return;
+          if (!this.context || this.context.state !== "running") {
+            this.unlock().then(ready => {
+              if (ready && !this.muted) this.playSound(name, value);
+            });
+            return;
+          }
+          this.playSound(name, value);
+        }
+
+        tone(frequency, duration, type = "sine", volume = .035, endFrequency = frequency, offset = 0) {
+          const now = this.context.currentTime + offset;
+          const oscillator = this.context.createOscillator();
+          const gain = this.context.createGain();
+          oscillator.type = type;
+          oscillator.frequency.setValueAtTime(frequency, now);
+          oscillator.frequency.exponentialRampToValueAtTime(Math.max(1, endFrequency), now + duration);
+          gain.gain.setValueAtTime(.0001, now);
+          gain.gain.exponentialRampToValueAtTime(volume, now + Math.min(.012, duration / 3));
+          gain.gain.exponentialRampToValueAtTime(.0001, now + duration);
+          oscillator.connect(gain);
+          gain.connect(this.context.destination);
+          oscillator.start(now);
+          oscillator.stop(now + duration + .01);
+        }
+
+        noise(duration, volume, cutoff = 1100, offset = 0) {
+          const context = this.context;
+          const length = Math.max(1, Math.floor(context.sampleRate * duration));
+          const buffer = context.createBuffer(1, length, context.sampleRate);
+          const samples = buffer.getChannelData(0);
+          for (let i = 0; i < length; i++) samples[i] = Math.random() * 2 - 1;
+          const source = context.createBufferSource();
+          const filter = context.createBiquadFilter();
+          const gain = context.createGain();
+          const now = context.currentTime + offset;
+          source.buffer = buffer;
+          filter.type = "lowpass";
+          filter.frequency.setValueAtTime(cutoff, now);
+          gain.gain.setValueAtTime(volume, now);
+          gain.gain.exponentialRampToValueAtTime(.0001, now + duration);
+          source.connect(filter);
+          filter.connect(gain);
+          gain.connect(context.destination);
+          source.start(now);
+          source.stop(now + duration);
+        }
+
+        playSound(name, value) {
+          if (name === "footstep") {
+            this.noise(.045, .012, 500);
+            this.tone(88, .055, "triangle", .012, 52);
+          } else if (name === "stance") {
+            const note = [510, 710, 390][value];
+            this.tone(note, .11, "sine", .027, note * 1.35);
+            this.tone(note * 1.5, .08, "triangle", .012, note * 1.8, .025);
+          } else if (name === "realm") {
+            this.tone(value ? 260 : 520, .18, "sine", .025, value ? 680 : 190);
+          } else if (name === "castEarth") {
+            this.tone(125, .24, "sawtooth", .025, 48);
+            this.noise(.09, .012, 700);
+          } else if (name === "castFrost") {
+            this.tone(760, .2, "sine", .025, 1180);
+            this.tone(1040, .14, "triangle", .014, 680, .035);
+          } else if (name === "castVoid") {
+            this.tone(210, .28, "triangle", .03, 42);
+            this.tone(92, .2, "sawtooth", .012, 180, .04);
+          } else if (name === "fizzle") {
+            this.noise(.09, .018, 900);
+            this.tone(190, .12, "square", .012, 65);
+          } else if (name === "shatter") {
+            this.noise(.24, .035, 1500);
+            this.tone(175, .2, "triangle", .022, 58);
+          } else if (name === "activate") {
+            this.tone(660, .16, "sine", .025, 990);
+            this.tone(880, .22, "sine", .02, 1320, .07);
+          } else if (name === "win") {
+            [523, 659, 784, 1047].forEach((note, index) => this.tone(note, .38, "sine", .025, note * 1.02, index * .14));
+          } else if (name === "defeat") {
+            this.tone(330, .5, "triangle", .035, 82);
+            this.tone(164, .42, "sine", .018, 55, .12);
+          }
+        }
+      }
+
+      const soundFX = new SoundFX(document.getElementById("sound-toggle"));
+
       function overlaps(a, b) {
         return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
       }
@@ -143,6 +319,7 @@
           this.crouching = false;
           this.castTimer = 0;
           this.stanceCooldown = 0;
+          this.footstepTimer = 0;
           this.tile = { x: 0, y: 0 };
           this.facingTile = { x: 1, y: 0 };
           this.spellTargetTile = { x: 1, y: 0 };
@@ -193,6 +370,15 @@
 
           const hazardCandidates = terrain.getHazardColliders(this, realm);
           this.syncTiles(input.mouse);
+          if (this.grounded && Math.abs(this.vx) > 45) {
+            this.footstepTimer -= dt;
+            if (this.footstepTimer <= 0) {
+              soundFX.play("footstep");
+              this.footstepTimer = .34;
+            }
+          } else {
+            this.footstepTimer = 0;
+          }
           return !hazardCandidates.some(hazard => overlaps(this, hazard));
         }
 
@@ -255,6 +441,7 @@
           this.target = target;
 
           window.addEventListener("keydown", event => {
+            soundFX.unlock();
             const code = event.code;
             if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Space"].includes(code)) event.preventDefault();
             if (!event.repeat && !this.keys.has(code)) this.pressed.add(code);
@@ -264,6 +451,7 @@
           window.addEventListener("blur", () => this.clear());
           target.addEventListener("pointermove", event => this.updateMouse(event));
           target.addEventListener("pointerdown", event => {
+            soundFX.unlock();
             this.updateMouse(event);
             this.mousePressed = true;
           });
@@ -575,6 +763,8 @@
       }
 
       function setState(next) {
+        if (next !== state && next === "WIN") soundFX.play("win");
+        if (next !== state && next === "LOSE") soundFX.play("defeat");
         state = next;
         if (next !== "PLAYING") spellBolts = [];
         input.clear();
@@ -583,12 +773,16 @@
       function switchRealm() {
         if (state !== "PLAYING") return;
         realm = 1 - realm;
+        soundFX.play("realm", realm);
         burst(player.x + player.w / 2, player.y + player.h / 2, realm ? "#ff9b59" : "#b9a2ff", 14);
       }
 
       function castSpell() {
         if (state !== "PLAYING") return;
-        if (player.stanceCooldown > 0) return;
+        if (player.stanceCooldown > 0) {
+          soundFX.play("fizzle");
+          return;
+        }
         const targetTile = player.getSpellTargetTile(input.mouse);
         player.faceTowardTile(targetTile);
         player.syncTiles(input.mouse);
@@ -596,6 +790,7 @@
         const spell = SPELLS[selectedSpell];
         player.castTimer = .42;
         player.stanceCooldown = .9;
+        soundFX.play(["castEarth", "castFrost", "castVoid"][selectedSpell]);
         const start = {
           x: player.x + player.w / 2 + player.facing * 12,
           y: player.y + player.h / 2 - 3
@@ -616,6 +811,12 @@
         });
       }
 
+      function selectStance(index) {
+        if (selectedSpell === index) return;
+        selectedSpell = index;
+        soundFX.play("stance", index);
+      }
+
       function impactSpellBolt(bolt) {
         const targetTile = bolt.tile;
         const spell = SPELLS[bolt.stance];
@@ -626,28 +827,33 @@
           h: TILE_SIZE
         };
         const stage = stages[level];
+        let activated = false;
         if (bolt.stance === 0) {
           const hazardIndex = terrain.hazards.findIndex(hazard => hazard.active && overlaps(targetBounds, hazard));
           if (hazardIndex >= 0) {
-            terrain.bridgeHazard(hazardIndex, targetTile);
+            activated = terrain.bridgeHazard(hazardIndex, targetTile);
+            if (activated) soundFX.play("activate");
             const [x, y, w] = stage.hazards[hazardIndex];
             burst(x + w / 2, y, spell.color, 18);
           } else {
             const wallIndex = terrain.walls.findIndex(wall => wall.active && overlaps(targetBounds, wall));
             if (wallIndex >= 0) {
-              terrain.breakWall(wallIndex);
+              activated = terrain.breakWall(wallIndex);
+              if (activated) soundFX.play("shatter");
               const [x, y, w, h] = stage.crackedWalls[wallIndex];
               burst(x + w / 2, y + h / 2, spell.color, 22);
             }
           }
         } else if (bolt.stance === 1) {
           terrain.hazards.forEach((hazard, index) => {
-            if (hazard.active && overlaps(targetBounds, hazard)) terrain.freezeHazard(index, 4);
+            if (hazard.active && overlaps(targetBounds, hazard)) activated = terrain.freezeHazard(index, 4) || activated;
           });
+          if (activated) soundFX.play("activate");
         } else if (!runeTaken) {
           const oldPosition = { x: player.x + player.w / 2, y: player.y + player.h / 2 };
           const runePosition = terrain.swapRune(targetTile, oldPosition);
           if (runePosition) {
+            activated = true;
             player.x = Math.max(0, Math.min(W - player.w, runePosition[0] - player.w / 2));
             player.y = Math.max(0, Math.min(H - player.h, runePosition[1] - player.h / 2));
             player.vx = 0;
@@ -656,8 +862,10 @@
             player.syncTiles(input.mouse);
             burst(oldPosition.x, oldPosition.y, spell.color, 24);
             burst(runePosition[0], runePosition[1], spell.color, 24);
+            soundFX.play("activate");
           }
         }
+        if (!activated) soundFX.play("fizzle");
         spellEffects.push({ x: bolt.targetX, y: bolt.targetY, color: bolt.color, stance: bolt.stance, life: .65, maxLife: .65 });
         tileFlashes.push({ tile: { ...targetTile }, color: bolt.color, life: .28, maxLife: .28 });
         burst(bolt.targetX, bolt.targetY, bolt.color, 12);
@@ -691,10 +899,10 @@
         if (state !== "PLAYING") return;
 
         for (let i = 0; i < SPELLS.length; i++) {
-          if (input.wasPressed(`Digit${i + 1}`) || input.wasPressed(`Numpad${i + 1}`)) selectedSpell = i;
+          if (input.wasPressed(`Digit${i + 1}`) || input.wasPressed(`Numpad${i + 1}`)) selectStance(i);
         }
-        if (input.wasPressed("KeyQ")) selectedSpell = (selectedSpell + SPELLS.length - 1) % SPELLS.length;
-        if (input.wasPressed("KeyF")) selectedSpell = (selectedSpell + 1) % SPELLS.length;
+        if (input.wasPressed("KeyQ")) selectStance((selectedSpell + SPELLS.length - 1) % SPELLS.length);
+        if (input.wasPressed("KeyF")) selectStance((selectedSpell + 1) % SPELLS.length);
         if (input.wasPressed("KeyE") || input.wasPressed("ShiftLeft") || input.wasPressed("ShiftRight")) switchRealm();
         if (input.wasPressed("Space")) castSpell();
         if (input.wasPressed("KeyW") || input.wasPressed("ArrowUp")) player.jump();
@@ -736,10 +944,12 @@
         if (!runeTaken && Math.hypot(player.x + player.w / 2 - runeX, player.y + player.h / 2 - runeY) < 30) {
           runeTaken = true;
           burst(runeX, runeY, "#f4d77e", 24);
+          soundFX.play("activate");
         }
         const [px, py] = stage.portal;
         if (runeTaken && player.x + player.w > px && player.x < px + 48 && player.y + player.h > py && player.y < py + 62) {
           burst(px + 24, py + 30, "#f4d77e", 30);
+          soundFX.play("activate");
           levelTimer = 1.15;
           setState("LEVEL_CLEAR");
         }
