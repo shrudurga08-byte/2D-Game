@@ -552,6 +552,9 @@
       let pulse = 0;
       let particles = [];
       let spellEffects = [];
+      let spellBolts = [];
+      let tileFlashes = [];
+      let screenShake = 0;
       let selectedSpell = 0;
       const terrain = new TerrainManager(WORLD_COLS, WORLD_ROWS);
       const player = new Player(70, 430, 25, 38);
@@ -562,6 +565,9 @@
         runeTaken = false;
         particles = [];
         spellEffects = [];
+        spellBolts = [];
+        tileFlashes = [];
+        screenShake = 0;
         terrain.load(stages[level]);
         selectedSpell = 0;
         state = "PLAYING";
@@ -570,6 +576,7 @@
 
       function setState(next) {
         state = next;
+        if (next !== "PLAYING") spellBolts = [];
         input.clear();
       }
 
@@ -589,9 +596,29 @@
         const spell = SPELLS[selectedSpell];
         player.castTimer = .42;
         player.stanceCooldown = .9;
-        spellEffects.push({ x: target.x, y: target.y, color: spell.color, stance: selectedSpell, life: .65, maxLife: .65 });
-        burst(target.x, target.y, spell.color, 12);
+        const start = {
+          x: player.x + player.w / 2 + player.facing * 12,
+          y: player.y + player.h / 2 - 3
+        };
+        const distance = Math.hypot(target.x - start.x, target.y - start.y);
+        spellBolts.push({
+          x: start.x,
+          y: start.y,
+          startX: start.x,
+          startY: start.y,
+          targetX: target.x,
+          targetY: target.y,
+          tile: { ...targetTile },
+          stance: selectedSpell,
+          color: spell.color,
+          elapsed: 0,
+          duration: Math.max(.1, Math.min(.38, distance / 2300))
+        });
+      }
 
+      function impactSpellBolt(bolt) {
+        const targetTile = bolt.tile;
+        const spell = SPELLS[bolt.stance];
         const targetBounds = {
           x: targetTile.x * TILE_SIZE,
           y: targetTile.y * TILE_SIZE,
@@ -599,7 +626,7 @@
           h: TILE_SIZE
         };
         const stage = stages[level];
-        if (selectedSpell === 0) {
+        if (bolt.stance === 0) {
           const hazardIndex = terrain.hazards.findIndex(hazard => hazard.active && overlaps(targetBounds, hazard));
           if (hazardIndex >= 0) {
             terrain.bridgeHazard(hazardIndex, targetTile);
@@ -613,7 +640,7 @@
               burst(x + w / 2, y + h / 2, spell.color, 22);
             }
           }
-        } else if (selectedSpell === 1) {
+        } else if (bolt.stance === 1) {
           terrain.hazards.forEach((hazard, index) => {
             if (hazard.active && overlaps(targetBounds, hazard)) terrain.freezeHazard(index, 4);
           });
@@ -631,6 +658,23 @@
             burst(runePosition[0], runePosition[1], spell.color, 24);
           }
         }
+        spellEffects.push({ x: bolt.targetX, y: bolt.targetY, color: bolt.color, stance: bolt.stance, life: .65, maxLife: .65 });
+        tileFlashes.push({ tile: { ...targetTile }, color: bolt.color, life: .28, maxLife: .28 });
+        burst(bolt.targetX, bolt.targetY, bolt.color, 12);
+        screenShake = Math.max(screenShake, 2.1);
+      }
+
+      function updateSpellBolts(dt) {
+        const active = [];
+        for (const bolt of spellBolts) {
+          bolt.elapsed += dt;
+          const progress = Math.min(1, bolt.elapsed / bolt.duration);
+          bolt.x = bolt.startX + (bolt.targetX - bolt.startX) * progress;
+          bolt.y = bolt.startY + (bolt.targetY - bolt.startY) * progress - Math.sin(progress * Math.PI) * 10;
+          if (progress >= 1) impactSpellBolt(bolt);
+          else active.push(bolt);
+        }
+        spellBolts = active;
       }
 
       function handleInput() {
@@ -668,6 +712,10 @@
         elapsed += dt;
         pulse += dt;
         handleInput();
+        updateSpellBolts(dt);
+        screenShake = Math.max(0, screenShake - dt * 24);
+        tileFlashes = tileFlashes.filter(flash => flash.life > 0);
+        for (const flash of tileFlashes) flash.life -= dt;
         player.castTimer = Math.max(0, player.castTimer - dt);
         terrain.update(dt);
         if (state === "LEVEL_CLEAR") {
@@ -721,6 +769,13 @@
 
       class Renderer {
         render() {
+          ctx.save();
+          if (screenShake > 0) {
+            ctx.translate(
+              Math.sin(elapsed * 83) * screenShake,
+              Math.cos(elapsed * 71) * screenShake * .55
+            );
+          }
           this.drawBackground();
           const stage = stages[level];
           for (const platform of stage.platforms) {
@@ -736,10 +791,13 @@
           this.drawBriarVines();
           this.drawPortal(stage.portal);
           this.drawArcaneTarget(terrain.runePosition);
+          this.drawTileFlashes();
+          this.drawSpellBolts();
           this.drawSpellEffects();
           this.drawTargetTile();
           this.drawParticles();
           if (state === "PLAYING" || state === "LEVEL_CLEAR") this.drawWizard();
+          ctx.restore();
           if (state === "PLAYING" || state === "LEVEL_CLEAR") this.drawHud();
           if (state === "MENU") this.drawOverlay("WIZARD SWITCH", "A fractured realm. One relic. Find your way through.", "PRESS ENTER OR CLICK TO BEGIN");
           if (state === "LEVEL_CLEAR") this.drawOverlay("REALM CONQUERED", "The veil parts. Your journey continues...", "PREPARING NEXT CHAMBER");
@@ -752,9 +810,9 @@
           const sky = ctx.createLinearGradient(0, 0, 0, H);
           sky.addColorStop(0, hot ? "#281820" : "#15182a");
           sky.addColorStop(1, hot ? "#412126" : "#25203a");
-          rect(0, 0, W, H, "#11111c");
+          rect(-4, -4, W + 8, H + 8, "#11111c");
           ctx.fillStyle = sky;
-          ctx.fillRect(0, 0, W, H);
+          ctx.fillRect(-4, -4, W + 8, H + 8);
           for (let i = 0; i < 54; i++) {
             const sx = (i * 193 + 31) % W;
             const sy = (i * 83 + 21) % 290;
@@ -1016,6 +1074,37 @@
           rect(target.x - 2, target.y - 2, 4, 4, SPELLS[selectedSpell].color);
           ctx.strokeRect(target.x - 7, target.y - 7, 14, 14);
           ctx.globalAlpha = 1;
+        }
+
+        drawTileFlashes() {
+          for (const flash of tileFlashes) {
+            const alpha = flash.life / flash.maxLife;
+            const x = flash.tile.x * TILE_SIZE;
+            const y = flash.tile.y * TILE_SIZE;
+            ctx.globalAlpha = alpha * .32;
+            rect(x + 2, y + 2, TILE_SIZE - 4, TILE_SIZE - 4, flash.color);
+            ctx.globalAlpha = alpha;
+            ctx.strokeStyle = flash.color;
+            ctx.lineWidth = 3;
+            ctx.strokeRect(x + 2, y + 2, TILE_SIZE - 4, TILE_SIZE - 4);
+          }
+          ctx.globalAlpha = 1;
+        }
+
+        drawSpellBolts() {
+          for (const bolt of spellBolts) {
+            ctx.strokeStyle = bolt.color;
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            ctx.moveTo(bolt.x - (bolt.targetX - bolt.startX) * .035, bolt.y - (bolt.targetY - bolt.startY) * .035);
+            ctx.lineTo(bolt.x, bolt.y);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(bolt.x, bolt.y, 4, 0, Math.PI * 2);
+            ctx.fillStyle = bolt.color;
+            ctx.fill();
+            rect(bolt.x - 1, bolt.y - 1, 2, 2, "#fff5d5");
+          }
         }
 
         drawSpellEffects() {
