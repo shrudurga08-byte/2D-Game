@@ -69,6 +69,7 @@
       font: 12px/1.5 "Segoe UI", sans-serif;
       letter-spacing: .06em;
       text-align: center;
+      max-width: 960px;
     }
 
     .controls strong { color: #e2c985; font-weight: 600; }
@@ -87,7 +88,7 @@
     <div class="frame">
       <canvas id="game" width="960" height="540" aria-label="Wizard Switch game"></canvas>
     </div>
-    <p class="controls"><strong>MOVE</strong> A / D or ← / → &nbsp;·&nbsp; <strong>JUMP</strong> W / ↑ / Space &nbsp;·&nbsp; <strong>SWITCH REALM</strong> E / Shift</p>
+    <p class="controls"><strong>MOVE</strong> A / D or ← / → &nbsp;·&nbsp; <strong>JUMP</strong> W / ↑ &nbsp;·&nbsp; <strong>CROUCH</strong> S / ↓ &nbsp;·&nbsp; <strong>SPELL</strong> 1–3 / Q / F &nbsp;·&nbsp; <strong>CAST</strong> Space / click &nbsp;·&nbsp; <strong>REALM</strong> E / Shift &nbsp;·&nbsp; <strong>RESTART</strong> R</p>
   </main>
   <script>
     (() => {
@@ -97,10 +98,78 @@
       const ctx = canvas.getContext("2d");
       ctx.imageSmoothingEnabled = false;
 
-      const W = 960;
-      const H = 540;
+      const TILE_SIZE = 60;
+      const WORLD_COLS = 16;
+      const WORLD_ROWS = 9;
+      const W = WORLD_COLS * TILE_SIZE;
+      const H = WORLD_ROWS * TILE_SIZE;
       const GRAVITY = 1450;
       const REALM = { moon: 0, ember: 1 };
+      const SPELLS = [
+        { name: "ARC SPARK", color: "#f4d77e" },
+        { name: "FROST SIGIL", color: "#9ce5f2" },
+        { name: "VEIL PULSE", color: "#c5a0ff" }
+      ];
+
+      function worldToTile(x, y) {
+        return {
+          x: Math.max(0, Math.min(WORLD_COLS - 1, Math.floor(x / TILE_SIZE))),
+          y: Math.max(0, Math.min(WORLD_ROWS - 1, Math.floor(y / TILE_SIZE)))
+        };
+      }
+
+      function tileCenter(tileX, tileY) {
+        return { x: tileX * TILE_SIZE + TILE_SIZE / 2, y: tileY * TILE_SIZE + TILE_SIZE / 2 };
+      }
+
+      class InputManager {
+        constructor(target) {
+          this.keys = new Set();
+          this.pressed = new Set();
+          this.mouse = { x: W / 2, y: H / 2, tileX: 8, tileY: 4, inside: false };
+          this.mousePressed = false;
+          this.target = target;
+
+          window.addEventListener("keydown", event => {
+            const code = event.code;
+            if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Space"].includes(code)) event.preventDefault();
+            if (!event.repeat && !this.keys.has(code)) this.pressed.add(code);
+            this.keys.add(code);
+          });
+          window.addEventListener("keyup", event => this.keys.delete(event.code));
+          window.addEventListener("blur", () => this.clear());
+          target.addEventListener("pointermove", event => this.updateMouse(event));
+          target.addEventListener("pointerdown", event => {
+            this.updateMouse(event);
+            this.mousePressed = true;
+          });
+          target.addEventListener("pointerleave", () => { this.mouse.inside = false; });
+        }
+
+        updateMouse(event) {
+          const bounds = this.target.getBoundingClientRect();
+          const x = Math.max(0, Math.min(W - 1, (event.clientX - bounds.left) * W / bounds.width));
+          const y = Math.max(0, Math.min(H - 1, (event.clientY - bounds.top) * H / bounds.height));
+          const tile = worldToTile(x, y);
+          this.mouse = { x, y, tileX: tile.x, tileY: tile.y, inside: true };
+        }
+
+        isDown(code) { return this.keys.has(code); }
+        wasPressed(code) { return this.pressed.has(code); }
+
+        finishFrame() {
+          this.pressed.clear();
+          this.mousePressed = false;
+        }
+
+        clear() {
+          this.keys.clear();
+          this.pressed.clear();
+          this.mousePressed = false;
+        }
+      }
+
+      const input = new InputManager(canvas);
       const stages = [
         {
           name: "THE HOLLOW KEEP",
@@ -140,11 +209,11 @@
       let lastTime = 0;
       let pulse = 0;
       let particles = [];
-      const keys = new Set();
+      let spellEffects = [];
+      let selectedSpell = 0;
       const player = { x: 70, y: 430, w: 25, h: 38, vx: 0, vy: 0, grounded: false, facing: 1 };
 
       function startLevel() {
-        const stage = stages[level];
         player.x = 70;
         player.y = 430;
         player.vx = 0;
@@ -153,20 +222,56 @@
         realm = REALM.moon;
         runeTaken = false;
         particles = [];
+        spellEffects = [];
+        selectedSpell = 0;
+        player.crouching = false;
         state = "PLAYING";
-        keys.clear();
-        void stage;
+        input.clear();
       }
 
       function setState(next) {
         state = next;
-        keys.clear();
+        input.clear();
       }
 
       function switchRealm() {
         if (state !== "PLAYING") return;
         realm = 1 - realm;
         burst(player.x + player.w / 2, player.y + player.h / 2, realm ? "#ff9b59" : "#b9a2ff", 14);
+      }
+
+      function castSpell() {
+        if (state !== "PLAYING") return;
+        const target = tileCenter(input.mouse.tileX, input.mouse.tileY);
+        const spell = SPELLS[selectedSpell];
+        spellEffects.push({ x: target.x, y: target.y, color: spell.color, life: .65, maxLife: .65 });
+        burst(target.x, target.y, spell.color, 12);
+      }
+
+      function handleInput() {
+        if (input.wasPressed("KeyR")) {
+          if (state === "MENU" || state === "WIN") level = 0;
+          startLevel();
+          return;
+        }
+        if (input.wasPressed("Enter")) activate();
+        if (input.mousePressed) {
+          if (state === "MENU" || state === "LOSE" || state === "WIN") activate();
+          else if (state === "PLAYING") castSpell();
+        }
+        if (state !== "PLAYING") return;
+
+        for (let i = 0; i < SPELLS.length; i++) {
+          if (input.wasPressed(`Digit${i + 1}`) || input.wasPressed(`Numpad${i + 1}`)) selectedSpell = i;
+        }
+        if (input.wasPressed("KeyQ")) selectedSpell = (selectedSpell + SPELLS.length - 1) % SPELLS.length;
+        if (input.wasPressed("KeyF")) selectedSpell = (selectedSpell + 1) % SPELLS.length;
+        if (input.wasPressed("KeyE") || input.wasPressed("ShiftLeft") || input.wasPressed("ShiftRight")) switchRealm();
+        if (input.wasPressed("Space")) castSpell();
+        if ((input.wasPressed("KeyW") || input.wasPressed("ArrowUp")) && player.grounded) {
+          player.vy = -540;
+          player.grounded = false;
+        }
       }
 
       function burst(x, y, color, count) {
@@ -180,6 +285,7 @@
       function update(dt) {
         elapsed += dt;
         pulse += dt;
+        handleInput();
         if (state === "LEVEL_CLEAR") {
           levelTimer -= dt;
           if (levelTimer <= 0) {
@@ -189,12 +295,13 @@
         }
         if (state !== "PLAYING") return;
 
-        const left = keys.has("ArrowLeft") || keys.has("KeyA");
-        const right = keys.has("ArrowRight") || keys.has("KeyD");
+        const left = input.isDown("ArrowLeft") || input.isDown("KeyA");
+        const right = input.isDown("ArrowRight") || input.isDown("KeyD");
         const move = (right ? 1 : 0) - (left ? 1 : 0);
         const target = move * 230;
         player.vx += (target - player.vx) * Math.min(1, dt * (move ? 12 : 15));
         if (move) player.facing = move;
+        player.crouching = input.isDown("KeyS") || input.isDown("ArrowDown");
 
         player.vy = Math.min(720, player.vy + GRAVITY * dt);
         player.x += player.vx * dt;
@@ -237,6 +344,8 @@
           p.vy += 170 * dt;
           p.life -= dt;
         }
+        spellEffects = spellEffects.filter(effect => effect.life > 0);
+        for (const effect of spellEffects) effect.life -= dt;
       }
 
       function rect(x, y, w, h, color) {
@@ -301,6 +410,17 @@
         const y = Math.round(player.y);
         const robe = realm === REALM.ember ? "#a94343" : "#554b91";
         const trim = realm === REALM.ember ? "#ffb46e" : "#d1c5ff";
+        if (player.crouching) {
+          rect(x + 2, y + 22, 22, 13, robe);
+          rect(x + 7, y + 12, 12, 12, "#e5bd91");
+          rect(x + 4, y + 11, 18, 4, trim);
+          rect(x + 7, y + 5, 13, 7, "#362c49");
+          rect(x + 11, y - 4, 5, 10, trim);
+          rect(x + 8, y + 35, 5, 3, "#d5c1a0");
+          rect(x + 17, y + 35, 5, 3, "#d5c1a0");
+          rect(x + (player.facing > 0 ? 15 : 7), y + 16, 3, 3, "#241a27");
+          return;
+        }
         rect(x + 5, y + 15, 16, 20, robe);
         rect(x + 2, y + 32, 22, 6, "#252032");
         rect(x + 7, y + 7, 12, 12, "#e5bd91");
@@ -346,12 +466,40 @@
       }
 
       function drawHud() {
-        rect(18, 16, 300, 64, "#0b0c16cc");
+        const playerTile = worldToTile(player.x + player.w / 2, player.y + player.h / 2);
+        rect(18, 16, 340, 80, "#0b0c16cc");
         text(stages[level].name, 34, 35, 14, "#eadab2", "left");
-        text(`RELIC ${runeTaken ? "CLAIMED" : "MISSING"}   ·   ${level + 1} / ${stages.length}`, 34, 59, 12, runeTaken ? "#f4d77e" : "#aaa1b1", "left");
+        text(`RELIC ${runeTaken ? "CLAIMED" : "MISSING"}   ·   ${level + 1} / ${stages.length}`, 34, 56, 12, runeTaken ? "#f4d77e" : "#aaa1b1", "left");
+        text(`${SPELLS[selectedSpell].name}   ·   TILE ${playerTile.x + 1},${playerTile.y + 1}`, 34, 78, 11, SPELLS[selectedSpell].color, "left");
         rect(778, 16, 164, 52, "#0b0c16cc");
         rect(791, 29, 18, 18, realm === REALM.ember ? "#ff9b59" : "#b9a2ff");
         text(realm === REALM.ember ? "EMBER REALM" : "MOON REALM", 820, 39, 12, "#eee5cf", "left");
+      }
+
+      function drawSpellTarget() {
+        if (!input.mouse.inside || state !== "PLAYING") return;
+        const { tileX, tileY } = input.mouse;
+        const { x, y } = tileCenter(tileX, tileY);
+        ctx.strokeStyle = SPELLS[selectedSpell].color;
+        ctx.lineWidth = 2;
+        ctx.globalAlpha = .8;
+        ctx.strokeRect(tileX * TILE_SIZE + 2, tileY * TILE_SIZE + 2, TILE_SIZE - 4, TILE_SIZE - 4);
+        rect(x - 2, y - 2, 4, 4, SPELLS[selectedSpell].color);
+        ctx.globalAlpha = 1;
+      }
+
+      function drawSpellEffects() {
+        for (const effect of spellEffects) {
+          const progress = 1 - effect.life / effect.maxLife;
+          ctx.globalAlpha = Math.max(0, 1 - progress);
+          ctx.strokeStyle = effect.color;
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.arc(effect.x, effect.y, 5 + progress * 24, 0, Math.PI * 2);
+          ctx.stroke();
+          rect(effect.x - 2, effect.y - 2, 4, 4, effect.color);
+        }
+        ctx.globalAlpha = 1;
       }
 
       function drawOverlay(title, subtitle, action) {
@@ -380,6 +528,8 @@
         }
         drawPortal(stage.portal);
         drawRune(stage.rune);
+        drawSpellEffects();
+        drawSpellTarget();
         for (const p of particles) {
           ctx.globalAlpha = Math.max(0, p.life / p.max);
           rect(p.x, p.y, p.size, p.size, p.color);
@@ -397,6 +547,7 @@
         const dt = lastTime ? Math.min((now - lastTime) / 1000, 0.05) : 0;
         lastTime = now;
         update(dt);
+        input.finishFrame();
         render();
         requestAnimationFrame(frame);
       }
@@ -410,26 +561,6 @@
           setState("MENU");
         }
       }
-
-      window.addEventListener("keydown", event => {
-        const code = event.code;
-        if (["ArrowLeft", "ArrowRight", "ArrowUp", "Space"].includes(code)) event.preventDefault();
-        const fresh = !keys.has(code);
-        keys.add(code);
-        if (!fresh) return;
-        if (code === "Enter") activate();
-        if (["KeyE", "ShiftLeft", "ShiftRight"].includes(code)) switchRealm();
-        if (["Space", "ArrowUp", "KeyW"].includes(code) && state === "PLAYING" && player.grounded) {
-          player.vy = -540;
-          player.grounded = false;
-        }
-      });
-      window.addEventListener("keyup", event => keys.delete(event.code));
-      window.addEventListener("blur", () => keys.clear());
-      canvas.addEventListener("pointerdown", () => {
-        if (state === "MENU" || state === "LOSE" || state === "WIN") activate();
-        else if (state === "PLAYING") switchRealm();
-      });
 
       requestAnimationFrame(frame);
     })();
