@@ -482,36 +482,57 @@
       }
 
       const input = new InputManager(canvas);
-      const stages = [
+      const levels = [
         {
           name: "THE HOLLOW KEEP",
-          platforms: [
-            [0, 478, 960, 62, -1], [116, 390, 168, 18, 0],
-            [332, 322, 158, 18, 1], [540, 385, 155, 18, 0],
-            [738, 300, 150, 18, 1]
-          ],
-          rune: [410, 278], arcaneTargets: [[410, 278]], portal: [874, 416], hazards: [[600, 456, 46, 22, 1]],
-          crackedWalls: [[430, 438, 30, 40]]
+          spawnPoint: { x: 70, y: 430 },
+          timeLimit: 90,
+          tileMap: {
+            platforms: [
+              [0, 478, 960, 62, -1], [116, 390, 168, 18, 0],
+              [332, 322, 158, 18, 1], [540, 385, 155, 18, 0],
+              [738, 300, 150, 18, 1]
+            ],
+            crackedWalls: [[430, 438, 30, 40]]
+          },
+          targets: [[410, 278]],
+          allowedSpells: [0, 1, 2],
+          portal: [874, 416],
+          hazards: [[600, 456, 46, 22, 1]]
         },
         {
           name: "THE ASHEN GALLERY",
-          platforms: [
-            [0, 478, 960, 62, -1], [80, 370, 150, 18, 0],
-            [270, 300, 160, 18, 1], [476, 365, 150, 18, 0],
-            [670, 285, 170, 18, 1]
-          ],
-          rune: [340, 256], arcaneTargets: [[340, 256]], portal: [826, 401], hazards: [[520, 456, 52, 22, 0], [714, 456, 44, 22, 1]],
-          crackedWalls: [[360, 438, 30, 40]]
+          spawnPoint: { x: 70, y: 430 },
+          timeLimit: 120,
+          tileMap: {
+            platforms: [
+              [0, 478, 960, 62, -1], [80, 370, 150, 18, 0],
+              [270, 300, 160, 18, 1], [476, 365, 150, 18, 0],
+              [670, 285, 170, 18, 1]
+            ],
+            crackedWalls: [[360, 438, 30, 40]]
+          },
+          targets: [[340, 256]],
+          allowedSpells: [0, 1, 2],
+          portal: [826, 401],
+          hazards: [[520, 456, 52, 22, 0], [714, 456, 44, 22, 1]]
         },
         {
           name: "THE STARLESS SPIRE",
-          platforms: [
-            [0, 478, 960, 62, -1], [100, 370, 150, 18, 1],
-            [300, 285, 150, 18, 0], [502, 360, 152, 18, 1],
-            [714, 270, 150, 18, 0]
-          ],
-          rune: [365, 241], arcaneTargets: [[365, 241]], portal: [860, 386], hazards: [[170, 456, 48, 22, 1], [560, 456, 48, 22, 0]],
-          crackedWalls: [[430, 438, 30, 40]]
+          spawnPoint: { x: 70, y: 430 },
+          timeLimit: 120,
+          tileMap: {
+            platforms: [
+              [0, 478, 960, 62, -1], [100, 370, 150, 18, 1],
+              [300, 285, 150, 18, 0], [502, 360, 152, 18, 1],
+              [714, 270, 150, 18, 0]
+            ],
+            crackedWalls: [[430, 438, 30, 40]]
+          },
+          targets: [[365, 241]],
+          allowedSpells: [0, 1, 2],
+          portal: [860, 386],
+          hazards: [[170, 456, 48, 22, 1], [560, 456, 48, 22, 0]]
         }
       ];
 
@@ -529,7 +550,7 @@
           this.targets = [];
           this.runePosition = null;
           this.revision = 0;
-          this.load(stages[0]);
+          this.load(levels[0]);
         }
 
         makeGrid() {
@@ -558,18 +579,18 @@
           this.frozenHazards = new Map();
           this.brokenWalls = new Set();
           this.revision = 0;
-          this.targets = (stage.arcaneTargets || [stage.rune]).map(([x, y], index) => ({
+          this.targets = stage.targets.map(([x, y], index) => ({
             id: index,
             x,
             y,
             kind: index === 0 ? "rune" : "arcane",
             energized: false
           }));
-          this.runePosition = [...stage.rune];
-          for (const [x, y, w, h, phase] of stage.platforms) {
+          this.runePosition = [...stage.targets[0]];
+          for (const [x, y, w, h, phase] of stage.tileMap.platforms) {
             this.addCollider({ x, y, w, h, kind: phase === -1 ? "ground" : "stone", phase, solid: true });
           }
-          for (const wall of stage.crackedWalls || []) {
+          for (const wall of stage.tileMap.crackedWalls || []) {
             this.walls.push(this.addCollider({ x: wall[0], y: wall[1], w: wall[2], h: wall[3], kind: "crackedWall", solid: true }));
           }
           stage.hazards.forEach(([x, y, w, h, phase], index) => {
@@ -782,13 +803,12 @@
       let state = "MENU";
       let level = 0;
       let realm = REALM.moon;
-      const STAGE_TIME_LIMITS = [90, 120];
       const TARGET_SCORE = 100;
       const TERRAIN_ALTERATION_SCORE = 10;
       const CLEAR_BONUS_PER_SECOND = 10;
       const FIZZLE_SCORE_PENALTY = 5;
       const FIZZLE_TIME_PENALTY = 3;
-      let stageTimeLeft = STAGE_TIME_LIMITS[0];
+      let stageTimeLeft = levels[0].timeLimit;
       let score = 0;
       let lastClearBonus = 0;
       let loseReason = "";
@@ -805,19 +825,36 @@
       const terrain = new TerrainManager(WORLD_COLS, WORLD_ROWS);
       const player = new Player(70, 430, 25, 38);
 
-      function startLevel() {
-        player.reset(70, 430);
+      function loadLevel(index) {
+        if (!Number.isInteger(index) || index < 0 || index >= levels.length) {
+          throw new RangeError(`Unknown level index: ${index}`);
+        }
+        const config = levels[index];
+        if (!config.spawnPoint || !Number.isFinite(config.spawnPoint.x) || !Number.isFinite(config.spawnPoint.y) ||
+            !Number.isFinite(config.timeLimit) || config.timeLimit <= 0 ||
+            !config.tileMap || !Array.isArray(config.tileMap.platforms) ||
+            !Array.isArray(config.targets) || config.targets.length === 0 ||
+            !Array.isArray(config.hazards)) {
+          throw new Error(`Level ${index} has an incomplete configuration`);
+        }
+        if (!Array.isArray(config.allowedSpells) || config.allowedSpells.length === 0 ||
+            config.allowedSpells.some(spell => !Number.isInteger(spell) || spell < 0 || spell >= SPELLS.length)) {
+          throw new Error(`Level ${index} must allow at least one valid spell`);
+        }
+        level = index;
+        player.reset(config.spawnPoint.x, config.spawnPoint.y);
         realm = REALM.moon;
-        stageTimeLeft = STAGE_TIME_LIMITS[Math.min(level, STAGE_TIME_LIMITS.length - 1)];
+        stageTimeLeft = config.timeLimit;
         lastClearBonus = 0;
+        levelTimer = 0;
         loseReason = "";
         particles = [];
         spellEffects = [];
         spellBolts = [];
         tileFlashes = [];
         screenShake = 0;
-        terrain.load(stages[level]);
-        selectedSpell = 0;
+        terrain.load(config);
+        selectedSpell = config.allowedSpells[0];
         state = "PLAYING";
         input.clear();
       }
@@ -882,9 +919,16 @@
       }
 
       function selectStance(index) {
+        if (!levels[level].allowedSpells.includes(index)) return;
         if (selectedSpell === index) return;
         selectedSpell = index;
         soundFX.play("stance", index);
+      }
+
+      function cycleStance(direction) {
+        const allowed = levels[level].allowedSpells;
+        const current = allowed.indexOf(selectedSpell);
+        selectStance(allowed[(current + direction + allowed.length) % allowed.length]);
       }
 
       function impactSpellBolt(bolt) {
@@ -896,7 +940,7 @@
           w: TILE_SIZE,
           h: TILE_SIZE
         };
-        const stage = stages[level];
+        const stage = levels[level];
         const energizedTargets = terrain.energizeTargetsAt(targetTile);
         let activated = energizedTargets.length > 0;
         let terrainAlterations = 0;
@@ -920,7 +964,7 @@
               if (broken) terrainAlterations++;
               activated = broken || activated;
               if (broken) soundFX.play("shatter");
-              const [x, y, w, h] = stage.crackedWalls[wallIndex];
+              const [x, y, w, h] = stage.tileMap.crackedWalls[wallIndex];
               burst(x + w / 2, y + h / 2, spell.color, 22);
             }
           }
@@ -985,7 +1029,7 @@
         if (input.wasPressed("KeyR")) {
           if (state === "MENU" || state === "WIN") level = 0;
           score = 0;
-          startLevel();
+          loadLevel(level);
           return;
         }
         if (input.wasPressed("Enter")) activate();
@@ -998,8 +1042,8 @@
         for (let i = 0; i < SPELLS.length; i++) {
           if (input.wasPressed(`Digit${i + 1}`) || input.wasPressed(`Numpad${i + 1}`)) selectStance(i);
         }
-        if (input.wasPressed("KeyQ")) selectStance((selectedSpell + SPELLS.length - 1) % SPELLS.length);
-        if (input.wasPressed("KeyF")) selectStance((selectedSpell + 1) % SPELLS.length);
+        if (input.wasPressed("KeyQ")) cycleStance(-1);
+        if (input.wasPressed("KeyF")) cycleStance(1);
         if (input.wasPressed("KeyE") || input.wasPressed("ShiftLeft") || input.wasPressed("ShiftRight")) switchRealm();
         if (input.wasPressed("Space")) castSpell();
         if (input.wasPressed("KeyW") || input.wasPressed("ArrowUp")) player.jump();
@@ -1035,13 +1079,12 @@
         if (state === "LEVEL_CLEAR") {
           levelTimer -= dt;
           if (levelTimer <= 0) {
-            if (level === stages.length - 1) setState("WIN");
-            else { level++; startLevel(); }
+            if (level === levels.length - 1) setState("WIN");
+            else loadLevel(level + 1);
           }
         }
         if (state !== "PLAYING") return;
 
-        const stage = stages[level];
         if (!player.update(dt, input, terrain, realm)) {
           loseReason = "HAZARD";
           setState("LOSE");
@@ -1088,12 +1131,12 @@
             );
           }
           this.drawBackground();
-          const stage = stages[level];
-          for (const platform of stage.platforms) {
+          const stage = levels[level];
+          for (const platform of stage.tileMap.platforms) {
             if (platform[4] === -1) this.drawGround(platform);
             else this.drawStone(platform);
           }
-          this.drawCrackedWalls(stage.crackedWalls);
+          this.drawCrackedWalls(stage.tileMap.crackedWalls || []);
           stage.hazards.forEach((hazard, index) => {
             if (terrain.bridges.has(index)) this.drawBridge(hazard);
             else if (terrain.frozenHazards.has(index)) this.drawFrozenHazard(hazard);
@@ -1369,11 +1412,11 @@
         drawHud() {
           const { facingTile } = player;
           rect(18, 16, 390, 80, "#0b0c16cc");
-          text(stages[level].name, 34, 35, 14, "#eadab2", "left");
+          text(levels[level].name, 34, 35, 14, "#eadab2", "left");
           text(`SCORE ${score}`, 390, 35, 13, "#f4d77e", "right");
           const targetsReady = terrain.energizedTargetCount === terrain.targets.length;
           const timerColor = stageTimeLeft < 15 ? "#ff8c70" : "#aaa1b1";
-          text(`TARGETS ${terrain.energizedTargetCount}/${terrain.targets.length}   ·   ${level + 1} / ${stages.length}   ·   ${Math.ceil(stageTimeLeft)}s`, 34, 56, 11, targetsReady ? "#8dffc4" : timerColor, "left");
+          text(`TARGETS ${terrain.energizedTargetCount}/${terrain.targets.length}   ·   ${level + 1} / ${levels.length}   ·   ${Math.ceil(stageTimeLeft)}s`, 34, 56, 11, targetsReady ? "#8dffc4" : timerColor, "left");
           const cooldown = player.stanceCooldown > 0 ? `${player.stanceCooldown.toFixed(1)}s` : "READY";
           text(`${SPELLS[selectedSpell].name} · F${facingTile.x + 1},${facingTile.y + 1} · ${cooldown}`, 34, 78, 10, SPELLS[selectedSpell].color, "left");
           rect(778, 16, 164, 52, "#0b0c16cc");
@@ -1492,7 +1535,7 @@
         if (state === "MENU" || state === "LOSE") {
           level = 0;
           score = 0;
-          startLevel();
+          loadLevel(0);
         } else if (state === "WIN") {
           level = 0;
           setState("MENU");
