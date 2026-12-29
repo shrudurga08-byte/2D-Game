@@ -782,8 +782,15 @@
       let state = "MENU";
       let level = 0;
       let realm = REALM.moon;
-      const STAGE_TIME_LIMIT = 90;
-      let stageTimeLeft = STAGE_TIME_LIMIT;
+      const STAGE_TIME_LIMITS = [90, 120];
+      const TARGET_SCORE = 100;
+      const TERRAIN_ALTERATION_SCORE = 10;
+      const CLEAR_BONUS_PER_SECOND = 10;
+      const FIZZLE_SCORE_PENALTY = 5;
+      const FIZZLE_TIME_PENALTY = 3;
+      let stageTimeLeft = STAGE_TIME_LIMITS[0];
+      let score = 0;
+      let lastClearBonus = 0;
       let loseReason = "";
       let levelTimer = 0;
       let elapsed = 0;
@@ -801,7 +808,8 @@
       function startLevel() {
         player.reset(70, 430);
         realm = REALM.moon;
-        stageTimeLeft = STAGE_TIME_LIMIT;
+        stageTimeLeft = STAGE_TIME_LIMITS[Math.min(level, STAGE_TIME_LIMITS.length - 1)];
+        lastClearBonus = 0;
         loseReason = "";
         particles = [];
         spellEffects = [];
@@ -822,6 +830,15 @@
         input.clear();
       }
 
+      function applyFizzlePenalty() {
+        score = Math.max(0, score - FIZZLE_SCORE_PENALTY);
+        stageTimeLeft = Math.max(0, stageTimeLeft - FIZZLE_TIME_PENALTY);
+        if (stageTimeLeft === 0) {
+          loseReason = "TIMEOUT";
+          setState("LOSE");
+        }
+      }
+
       function switchRealm() {
         if (state !== "PLAYING") return;
         realm = 1 - realm;
@@ -833,6 +850,7 @@
         if (state !== "PLAYING") return;
         if (player.stanceCooldown > 0) {
           soundFX.play("fizzle");
+          applyFizzlePenalty();
           return;
         }
         const targetTile = player.getSpellTargetTile(input.mouse);
@@ -881,6 +899,7 @@
         const stage = stages[level];
         const energizedTargets = terrain.energizeTargetsAt(targetTile);
         let activated = energizedTargets.length > 0;
+        let terrainAlterations = 0;
         if (activated) {
           for (const target of energizedTargets) burst(target.x, target.y, spell.color, 16);
           soundFX.play("activate");
@@ -889,6 +908,7 @@
           const hazardIndex = terrain.hazards.findIndex(hazard => hazard.active && overlaps(targetBounds, hazard));
           if (hazardIndex >= 0) {
             const bridged = terrain.bridgeHazard(hazardIndex, targetTile);
+            if (bridged) terrainAlterations++;
             activated = bridged || activated;
             if (bridged) soundFX.play("activate");
             const [x, y, w] = stage.hazards[hazardIndex];
@@ -897,6 +917,7 @@
             const wallIndex = terrain.walls.findIndex(wall => wall.active && overlaps(targetBounds, wall));
             if (wallIndex >= 0) {
               const broken = terrain.breakWall(wallIndex);
+              if (broken) terrainAlterations++;
               activated = broken || activated;
               if (broken) soundFX.play("shatter");
               const [x, y, w, h] = stage.crackedWalls[wallIndex];
@@ -905,13 +926,17 @@
           }
         } else if (bolt.stance === 1) {
           terrain.hazards.forEach((hazard, index) => {
-            if (hazard.active && overlaps(targetBounds, hazard)) activated = terrain.freezeHazard(index, 4) || activated;
+            if (hazard.active && overlaps(targetBounds, hazard) && terrain.freezeHazard(index, 4)) {
+              terrainAlterations++;
+              activated = true;
+            }
           });
           if (activated) soundFX.play("activate");
         } else {
           const oldPosition = { x: player.x + player.w / 2, y: player.y + player.h / 2 };
           const runePosition = terrain.swapRune(targetTile, oldPosition);
           if (runePosition) {
+            terrainAlterations++;
             activated = true;
             player.x = Math.max(0, Math.min(W - player.w, runePosition[0] - player.w / 2));
             player.y = Math.max(0, Math.min(H - player.h, runePosition[1] - player.h / 2));
@@ -924,7 +949,11 @@
             soundFX.play("activate");
           }
         }
-        if (!activated) soundFX.play("fizzle");
+        score += energizedTargets.length * TARGET_SCORE + terrainAlterations * TERRAIN_ALTERATION_SCORE;
+        if (!activated) {
+          soundFX.play("fizzle");
+          applyFizzlePenalty();
+        }
         spellEffects.push({ x: bolt.targetX, y: bolt.targetY, color: bolt.color, stance: bolt.stance, life: .65, maxLife: .65 });
         tileFlashes.push({ tile: { ...targetTile }, color: bolt.color, life: .28, maxLife: .28 });
         burst(bolt.targetX, bolt.targetY, bolt.color, 12);
@@ -946,6 +975,8 @@
 
       function beginLevelClear() {
         if (state !== "PLAYING" || !terrain.allTargetsEnergized) return;
+        lastClearBonus = Math.floor(Math.max(0, stageTimeLeft)) * CLEAR_BONUS_PER_SECOND;
+        score += lastClearBonus;
         levelTimer = 1.15;
         setState("LEVEL_CLEAR");
       }
@@ -953,6 +984,7 @@
       function handleInput() {
         if (input.wasPressed("KeyR")) {
           if (state === "MENU" || state === "WIN") level = 0;
+          score = 0;
           startLevel();
           return;
         }
@@ -1016,6 +1048,7 @@
           return;
         }
         const activatedTargets = terrain.energizeTargetsNear(player.x + player.w / 2, player.y + player.h / 2, 30);
+        score += activatedTargets.length * TARGET_SCORE;
         for (const target of activatedTargets) {
           burst(target.x, target.y, "#f4d77e", 24);
           soundFX.play("activate");
@@ -1077,12 +1110,12 @@
           if (state === "PLAYING" || state === "LEVEL_CLEAR") this.drawWizard();
           ctx.restore();
           if (state === "PLAYING" || state === "LEVEL_CLEAR") this.drawHud();
-          if (state === "MENU") this.drawOverlay("WIZARD SWITCH", "A fractured realm. Awaken its arcane targets.", "PRESS ENTER OR CLICK TO BEGIN");
-          if (state === "LEVEL_CLEAR") this.drawOverlay("REALM CONQUERED", "The veil parts. Your journey continues...", "PREPARING NEXT CHAMBER");
-          if (state === "WIN") this.drawOverlay("THE VEIL IS MENDED", "All targets energized. The realms are at peace.", "PRESS ENTER TO PLAY AGAIN");
+          if (state === "MENU") this.drawOverlay("WIZARD SWITCH", "Target +100 · terrain +10 · clear +10/s · fizzle −5/−3s", "PRESS ENTER OR CLICK TO BEGIN");
+          if (state === "LEVEL_CLEAR") this.drawOverlay("REALM CONQUERED", `Time bonus +${lastClearBonus} points · The veil parts.`, "PREPARING NEXT CHAMBER");
+          if (state === "WIN") this.drawOverlay("THE VEIL IS MENDED", `Final score: ${score} · all targets energized.`, "PRESS ENTER TO PLAY AGAIN");
           if (state === "LOSE") {
             const timeout = loseReason === "TIMEOUT";
-            this.drawOverlay(timeout ? "TIME EXPIRED" : "LOST TO THE VEIL", timeout ? "The chamber's magic has run out." : "An active hazard claims another wandering soul.", "PRESS ENTER TO TRY AGAIN");
+            this.drawOverlay(timeout ? "TIME EXPIRED" : "LOST TO THE VEIL", `${timeout ? "The chamber's magic has run out." : "An active hazard claims another wandering soul."} Score: ${score}`, "PRESS ENTER TO TRY AGAIN");
           }
         }
 
@@ -1334,9 +1367,10 @@
         }
 
         drawHud() {
-          const { tile, facingTile } = player;
-          rect(18, 16, 340, 80, "#0b0c16cc");
+          const { facingTile } = player;
+          rect(18, 16, 390, 80, "#0b0c16cc");
           text(stages[level].name, 34, 35, 14, "#eadab2", "left");
+          text(`SCORE ${score}`, 390, 35, 13, "#f4d77e", "right");
           const targetsReady = terrain.energizedTargetCount === terrain.targets.length;
           const timerColor = stageTimeLeft < 15 ? "#ff8c70" : "#aaa1b1";
           text(`TARGETS ${terrain.energizedTargetCount}/${terrain.targets.length}   ·   ${level + 1} / ${stages.length}   ·   ${Math.ceil(stageTimeLeft)}s`, 34, 56, 11, targetsReady ? "#8dffc4" : timerColor, "left");
@@ -1457,6 +1491,7 @@
       function activate() {
         if (state === "MENU" || state === "LOSE") {
           level = 0;
+          score = 0;
           startLevel();
         } else if (state === "WIN") {
           level = 0;
