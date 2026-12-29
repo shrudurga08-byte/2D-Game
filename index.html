@@ -132,6 +132,7 @@
       const H = WORLD_ROWS * TILE_SIZE;
       const GRAVITY = 1450;
       const SPELL_CAST_COOLDOWN = .9;
+      const FROST_BIND_DURATION = 3.5;
       const REALM = { moon: 0, ember: 1 };
       const SPELLS = [
         { name: "EARTH PULSE", color: "#ffc06d" },
@@ -515,7 +516,7 @@
             ]
           },
           targets: [[340, 256], [760, 241]],
-          targetSync: { targetIds: [0, 1], window: 10 },
+          targetSync: { targetIds: [0, 1], window: 8 },
           targetRules: [
             { requiredSpell: 1, requiresFrozenWisp: true },
             { requiredSpell: 2, requiresBridgedHazard: 0 }
@@ -525,10 +526,11 @@
           portal: [826, 401],
           targetBarrier: { hazardIndex: 0, bypassSpell: 2 },
           hazards: [[420, 478, 120, 62, -1]],
-          hazardCycles: [{ hazardIndex: 0, cycle: 5.2, activeFor: 3.4, offset: 0.6 }],
+          hazardCycles: [{ hazardIndex: 0, cycle: 5.2, activeFor: 3.4, telegraph: 1.25, offset: 0.6 }],
+          earthPillars: { height: 42, duration: 6, maxActive: 2 },
           wisps: [
-            { x: 288, y: 426, w: 26, h: 24, minX: 260, maxX: 400, speed: 74 },
-            { x: 570, y: 426, w: 26, h: 24, minX: 554, maxX: 674, speed: 88 }
+            { x: 288, y: 426, w: 26, h: 24, minX: 260, maxX: 400, speed: 58 },
+            { x: 570, y: 426, w: 26, h: 24, minX: 554, maxX: 674, speed: 64 }
           ]
         },
         {
@@ -561,16 +563,17 @@
             ]
           },
           targets: [[185, 352], [775, 352]],
-          targetSync: { targetIds: [0, 1], window: 10 },
+          targetSync: { targetIds: [0, 1], window: 8 },
           allowedSpells: [0, 1, 2],
           portal: [860, 402],
           hazards: [],
+          earthPillars: { height: 42, duration: 6, maxActive: 2 },
           wisps: [
-            { x: 360, y: 426, w: 26, h: 24, minX: 310, maxX: 640, speed: 82 }
+            { x: 360, y: 426, w: 26, h: 24, minX: 310, maxX: 640, speed: 62 }
           ],
           geysers: [
-            { x: 292, baseY: 478, w: 42, height: 96, cycle: 3.8, activeFor: 1.2, offset: 0.5 },
-            { x: 612, baseY: 478, w: 48, height: 112, cycle: 4.4, activeFor: 1.25, offset: 2.1 }
+            { x: 292, baseY: 478, w: 42, height: 96, cycle: 5.2, activeFor: 1.2, telegraph: 1.4, offset: 1.7 },
+            { x: 612, baseY: 478, w: 48, height: 112, cycle: 6, activeFor: 1.3, telegraph: 1.5, offset: 4 }
           ]
         }
       ];
@@ -586,6 +589,8 @@
           this.bridges = new Map();
           this.frozenHazards = new Map();
           this.brokenWalls = new Set();
+          this.pillars = [];
+          this.earthPillarConfig = null;
           this.targets = [];
           this.runePosition = null;
           this.revision = 0;
@@ -617,6 +622,8 @@
           this.bridges = new Map();
           this.frozenHazards = new Map();
           this.brokenWalls = new Set();
+          this.pillars = [];
+          this.earthPillarConfig = stage.earthPillars || null;
           this.wisps = [];
           this.geysers = [];
           this.targetSync = null;
@@ -642,7 +649,8 @@
             direction: 1,
             frozen: false,
             frozenFor: 0,
-            everFrozen: false
+            everFrozen: false,
+            stoneCollider: null
           }));
           this.geysers = (stage.geysers || []).map(geyser => {
             const cycleTime = (geyser.offset || 0) % geyser.cycle;
@@ -674,6 +682,7 @@
             }
             hazard.cycle = cycle.cycle;
             hazard.activeFor = cycle.activeFor;
+            hazard.telegraph = cycle.telegraph || .8;
             hazard.cycleTime = (cycle.offset || 0) % cycle.cycle;
             hazard.active = hazard.cycleTime < hazard.activeFor;
             if (!hazard.active) {
@@ -708,6 +717,44 @@
           });
           this.colliders.push(collider);
           return collider;
+        }
+
+        removeCollider(collider) {
+          if (!collider || !collider.active) return false;
+          collider.active = false;
+          for (const { cell } of collider.cells) this.refreshCell(cell);
+          return true;
+        }
+
+        raiseEarthPillar(tile, duration) {
+          if (!this.earthPillarConfig || this.pillars.length >= this.earthPillarConfig.maxActive) return false;
+          const x = tile.x * TILE_SIZE;
+          const tileTop = tile.y * TILE_SIZE;
+          const support = this.colliders
+            .filter(collider => collider.active && collider.solid &&
+              collider.y >= tileTop && x < collider.x + collider.w && x + TILE_SIZE > collider.x)
+            .sort((a, b) => a.y - b.y)[0];
+          if (!support) return false;
+          const height = this.earthPillarConfig.height;
+          const bounds = { x, y: support.y - height, w: TILE_SIZE, h: height };
+          if (this.getSolidColliders(bounds, REALM.moon).some(collider => overlaps(bounds, collider)) ||
+              this.hazards.some(hazard => hazard.active && overlaps(bounds, hazard)) ||
+              this.geysers.some(geyser => geyser.active && overlaps(bounds, this.geyserBounds(geyser)))) return false;
+          const collider = this.addCollider({
+            ...bounds,
+            kind: "earthPillar",
+            phase: -1,
+            solid: true
+          });
+          this.pillars.push({ collider, remaining: duration });
+          for (const wisp of this.wisps) {
+            if (wisp.frozen || !overlaps(wisp, collider)) continue;
+            const leftSide = wisp.x + wisp.w / 2 < collider.x + collider.w / 2;
+            wisp.direction = leftSide ? -1 : 1;
+            wisp.x = leftSide ? collider.x - wisp.w : collider.x + collider.w;
+            wisp.x = Math.max(wisp.minX, Math.min(wisp.maxX - wisp.w, wisp.x));
+          }
+          return true;
         }
 
         refreshCell(cell) {
@@ -859,6 +906,15 @@
           wisp.frozen = true;
           wisp.frozenFor = duration;
           wisp.everFrozen = true;
+          wisp.stoneCollider = this.addCollider({
+            x: wisp.x - 4,
+            y: wisp.y + 4,
+            w: wisp.w + 8,
+            h: 8,
+            kind: "frozenWisp",
+            phase: -1,
+            solid: true
+          });
           return true;
         }
 
@@ -959,16 +1015,37 @@
             hazard.active = active;
             for (const { cell } of hazard.cells) this.refreshCell(cell);
           }
+          for (let index = this.pillars.length - 1; index >= 0; index--) {
+            const pillar = this.pillars[index];
+            pillar.remaining -= dt;
+            if (pillar.remaining > 0) continue;
+            this.removeCollider(pillar.collider);
+            this.pillars.splice(index, 1);
+          }
           for (const wisp of this.wisps) {
             if (wisp.frozen) {
               wisp.frozenFor -= dt;
               if (wisp.frozenFor <= 0) {
                 wisp.frozen = false;
                 wisp.frozenFor = 0;
+                this.removeCollider(wisp.stoneCollider);
+                wisp.stoneCollider = null;
               }
               continue;
             }
-            wisp.x += wisp.direction * wisp.speed * dt;
+            const nextBounds = {
+              x: wisp.x + wisp.direction * wisp.speed * dt,
+              y: wisp.y,
+              w: wisp.w,
+              h: wisp.h
+            };
+            const pillar = this.pillars.find(item => item.collider.active && overlaps(nextBounds, item.collider));
+            if (pillar) {
+              const leftSide = wisp.x + wisp.w / 2 < pillar.collider.x + pillar.collider.w / 2;
+              wisp.direction = leftSide ? -1 : 1;
+            } else {
+              wisp.x = nextBounds.x;
+            }
             if (wisp.x <= wisp.minX || wisp.x + wisp.w >= wisp.maxX) {
               wisp.x = Math.max(wisp.minX, Math.min(wisp.maxX - wisp.w, wisp.x));
               wisp.direction *= -1;
@@ -1081,6 +1158,12 @@
                 (!Number.isInteger(rule.requiresBridgedHazard) || rule.requiresBridgedHazard < 0 ||
                  rule.requiresBridgedHazard >= config.hazards.length))))) {
           throw new Error(`Level ${index} has invalid target requirements`);
+        }
+        if (config.earthPillars &&
+            (!Number.isFinite(config.earthPillars.height) || config.earthPillars.height <= 0 ||
+             !Number.isFinite(config.earthPillars.duration) || config.earthPillars.duration <= 0 ||
+             !Number.isInteger(config.earthPillars.maxActive) || config.earthPillars.maxActive <= 0)) {
+          throw new Error(`Level ${index} has an invalid Earth Pillar configuration`);
         }
         level = index;
         player.reset(config.spawnPoint.x, config.spawnPoint.y);
@@ -1202,8 +1285,13 @@
         const rune = bolt.stance === 2 ? terrain.runeAt(targetTile) : null;
         const safeSwapPosition = rune ? terrain.findSafeSwapPosition(rune, player, realm) : null;
         const blockedBySwap = !!rune && !safeSwapPosition;
+        const blockedByEruptingGeyser = bolt.stance === 2 && terrain.geysers.some(geyser => {
+          if (!geyser.active) return false;
+          const plume = terrain.geyserBounds(geyser);
+          return overlaps(targetBounds, plume) || overlaps(player, plume);
+        });
         const blocked = terrain.isSpellBlockedByWall(start, targetCenter, targetTile) ||
-          blockedByHazard || blockedBySwap || blockedByTargetRule;
+          blockedByHazard || blockedBySwap || blockedByTargetRule || blockedByEruptingGeyser;
         const energizedTargets = blocked ? [] : terrain.energizeTargetsAt(targetTile, bolt.stance);
         let activated = energizedTargets.length > 0;
         let terrainAlterations = 0;
@@ -1229,17 +1317,22 @@
               if (broken) soundFX.play("shatter");
               const [x, y, w, h] = stage.tileMap.crackedWalls[wallIndex];
               burst(x + w / 2, y + h / 2, spell.color, 22);
+            } else if (stage.earthPillars && terrain.raiseEarthPillar(targetTile, stage.earthPillars.duration)) {
+              terrainAlterations++;
+              activated = true;
+              soundFX.play("activate");
+              burst(targetBounds.x + targetBounds.w / 2, targetBounds.y + targetBounds.h / 2, spell.color, 16);
             }
           }
         } else if (!blocked && bolt.stance === 1) {
           terrain.hazards.forEach((hazard, index) => {
-            if (hazard.active && overlaps(targetBounds, hazard) && terrain.freezeHazard(index, 4)) {
+            if (hazard.active && overlaps(targetBounds, hazard) && terrain.freezeHazard(index, FROST_BIND_DURATION)) {
               terrainAlterations++;
               activated = true;
             }
           });
           terrain.wisps.forEach(wisp => {
-            if (overlaps(targetBounds, wisp) && terrain.freezeWisp(wisp, 4)) {
+            if (overlaps(targetBounds, wisp) && terrain.freezeWisp(wisp, FROST_BIND_DURATION)) {
               terrainAlterations++;
               activated = true;
             }
@@ -1417,6 +1510,7 @@
             else if (cycle) this.drawCyclingTrench(hazard, terrain.hazards[index]);
             else if (hazard[4] === -1 || hazard[4] === realm) this.drawChasm(hazard);
           });
+          this.drawEarthPillars();
           this.drawDynamicHazards();
           this.drawBriarVines();
           this.drawPuzzleGuide();
@@ -1570,7 +1664,7 @@
             this.drawChasm([x, y, w, h]);
             return;
           }
-          const warning = hazard.cycleTime > hazard.cycle - .8;
+          const warning = hazard.cycleTime > hazard.cycle - hazard.telegraph;
           rect(x - 6, y - 7, w + 12, h + 13, "#11111a");
           rect(x - 3, y - 4, w + 6, 4, "#51434a");
           rect(x, y, w, h, "#211820");
@@ -1610,7 +1704,8 @@
 
         drawDynamicHazards() {
           for (const geyser of terrain.geysers) {
-            const warning = !geyser.capped && !geyser.active && geyser.cycleTime > geyser.cycle - .75;
+            const warning = !geyser.capped && !geyser.active &&
+              geyser.cycleTime > geyser.cycle - (geyser.telegraph || 1.4);
             rect(geyser.x - 5, geyser.baseY - 5, geyser.w + 10, 8, "#3b3033");
             rect(geyser.x, geyser.baseY - 7, geyser.w, 5, geyser.capped ? "#8de5f0" : "#b66b4b");
             if (geyser.capped) {
@@ -1629,8 +1724,10 @@
               }
               rect(geyser.x + geyser.w / 2 - 3, bounds.y + 8, 6, Math.max(4, bounds.h - 14), "#fff0a3");
             } else if (warning) {
-              ctx.globalAlpha = .45 + Math.sin(pulse * 16) * .2;
+              const progress = 1 - (geyser.cycle - geyser.cycleTime) / (geyser.telegraph || 1.4);
+              ctx.globalAlpha = .5 + Math.sin(pulse * 12) * .2;
               rect(geyser.x + 4, geyser.baseY - 12, geyser.w - 8, 5, "#ffad59");
+              rect(geyser.x + geyser.w / 2 - 2, geyser.baseY - 18 - progress * 24, 4, 8, "#ffd27a");
               ctx.globalAlpha = 1;
             }
           }
@@ -1638,6 +1735,10 @@
             const cx = wisp.x + wisp.w / 2;
             const cy = wisp.y + wisp.h / 2;
             const color = wisp.frozen ? "#a5f5ff" : "#ff9c4c";
+            if (wisp.frozen) {
+              rect(wisp.x - 4, wisp.y + 4, wisp.w + 8, 8, "#3d8496");
+              rect(wisp.x - 3, wisp.y + 4, wisp.w + 6, 3, "#bcffff");
+            }
             ctx.save();
             ctx.shadowColor = color;
             ctx.shadowBlur = wisp.frozen ? 8 : 13;
@@ -1657,6 +1758,19 @@
               rect(wisp.direction > 0 ? wisp.x - 8 : wisp.x + wisp.w, cy - 2, 8, 4, "#ff663f");
             }
             ctx.restore();
+          }
+        }
+
+        drawEarthPillars() {
+          for (const { collider } of terrain.pillars) {
+            const { x, y, w, h } = collider;
+            rect(x, y, w, h, "#353440");
+            rect(x + 4, y + 4, w - 8, h - 4, "#595766");
+            rect(x, y, w, 4, "#c2a16b");
+            for (let seam = y + 14; seam < y + h; seam += 14) {
+              rect(x + 2, seam, w - 4, 2, "#292834");
+            }
+            rect(x + w / 2 - 1, y + 5, 2, h - 8, "#777484");
           }
         }
 
@@ -1814,8 +1928,8 @@
             }
             text(`${synced}/${sync.targetIds.length}`, 390, 109, 9, "#d7fbff", "right");
             const guidance = level === 1
-              ? "FROST WISP · EARTH FLARE · VOID SWAP"
-              : "FROST: WISPS 4s · CAP GEYSERS";
+              ? "FROST WISP 3.5s · EARTH FLARE · VOID SWAP"
+              : "FROST: WISPS 3.5s · CAP GEYSERS";
             text(guidance, 34, 125, 9, "#b8e9ee", "left");
           } else if (level === 0) {
             text("EARTH: BREAK 1-TILE DOOR → BRIDGE OR VOID SWAP", 34, 99, 9, "#d5c6a9", "left");
