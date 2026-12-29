@@ -131,6 +131,7 @@
       const W = WORLD_COLS * TILE_SIZE;
       const H = WORLD_ROWS * TILE_SIZE;
       const GRAVITY = 1450;
+      const SPELL_CAST_COOLDOWN = .9;
       const REALM = { moon: 0, ember: 1 };
       const SPELLS = [
         { name: "EARTH PULSE", color: "#ffc06d" },
@@ -318,7 +319,7 @@
           this.facing = 1;
           this.crouching = false;
           this.castTimer = 0;
-          this.stanceCooldown = 0;
+          this.spellCooldown = 0;
           this.footstepTimer = 0;
           this.tile = { x: 0, y: 0 };
           this.facingTile = { x: 1, y: 0 };
@@ -354,7 +355,7 @@
         }
 
         update(dt, input, terrain, realm) {
-          this.stanceCooldown = Math.max(0, this.stanceCooldown - dt);
+          this.spellCooldown = Math.max(0, this.spellCooldown - dt);
           const left = input.isDown("ArrowLeft") || input.isDown("KeyA");
           const right = input.isDown("ArrowRight") || input.isDown("KeyD");
           const move = (right ? 1 : 0) - (left ? 1 : 0);
@@ -493,7 +494,8 @@
               [116, 390, 168, 18, 0],
               [738, 300, 150, 18, 1]
             ],
-            crackedWalls: [[340, 280, 30, 198]]
+            permanentWalls: [[340, 280, 30, 138]],
+            crackedWalls: [[340, 418, 30, 60]]
           },
           targets: [[820, 450]],
           allowedSpells: [0, 2],
@@ -590,6 +592,9 @@
           this.runePosition = [...stage.targets[0]];
           for (const [x, y, w, h, phase] of stage.tileMap.platforms) {
             this.addCollider({ x, y, w, h, kind: phase === -1 ? "ground" : "stone", phase, solid: true });
+          }
+          for (const [x, y, w, h] of stage.tileMap.permanentWalls || []) {
+            this.addCollider({ x, y, w, h, kind: "stone", phase: -1, solid: true });
           }
           for (const wall of stage.tileMap.crackedWalls || []) {
             this.walls.push(this.addCollider({ x: wall[0], y: wall[1], w: wall[2], h: wall[3], kind: "crackedWall", solid: true }));
@@ -702,6 +707,45 @@
           return false;
         }
 
+        canOccupy(bounds, realm) {
+          if (bounds.x < 0 || bounds.y < 0 || bounds.x + bounds.w > W || bounds.y + bounds.h > H) return false;
+          const overlapsSolid = this.getSolidColliders(bounds, realm).some(collider => overlaps(bounds, collider));
+          const overlapsHazard = this.getHazardColliders(bounds, realm).some(collider => overlaps(bounds, collider));
+          if (overlapsSolid || overlapsHazard) return false;
+          const bottom = bounds.y + bounds.h;
+          const fallBounds = { x: bounds.x, y: bottom, w: bounds.w, h: H - bottom };
+          const landingY = this.getSolidColliders(fallBounds, realm)
+            .filter(solid => solid.y >= bottom && bounds.x < solid.x + solid.w && bounds.x + bounds.w > solid.x)
+            .reduce((nearest, solid) => Math.min(nearest, solid.y), H);
+          const fallPath = { x: bounds.x, y: bottom, w: bounds.w, h: landingY - bottom };
+          return !this.getHazardColliders(fallPath, realm).some(hazard => overlaps(fallPath, hazard));
+        }
+
+        runeAt(tile) {
+          return this.targets.find(target => {
+            if (target.kind !== "rune") return false;
+            const runeTile = worldToTile(target.x, target.y);
+            return runeTile.x === tile.x && runeTile.y === tile.y;
+          }) || null;
+        }
+
+        findSafeSwapPosition(rune, player, realm) {
+          const base = { x: rune.x - player.w / 2, y: rune.y - player.h / 2 };
+          const candidates = [];
+          for (let offsetY = -TILE_SIZE; offsetY <= TILE_SIZE; offsetY += 8) {
+            for (let offsetX = -TILE_SIZE; offsetX <= TILE_SIZE; offsetX += 8) {
+              const distance = Math.hypot(offsetX, offsetY);
+              if (distance <= TILE_SIZE) candidates.push({ x: base.x + offsetX, y: base.y + offsetY, distance });
+            }
+          }
+          candidates.sort((a, b) => a.distance - b.distance);
+          for (const candidate of candidates) {
+            const bounds = { x: candidate.x, y: candidate.y, w: player.w, h: player.h };
+            if (this.canOccupy(bounds, realm)) return { x: candidate.x, y: candidate.y };
+          }
+          return null;
+        }
+
         bridgeHazard(index, tile) {
           const hazard = this.hazards[index];
           if (!hazard || !hazard.active) return false;
@@ -801,11 +845,9 @@
           });
         }
 
-        swapRune(target, newPosition) {
-          const rune = this.targets.find(item => item.kind === "rune");
-          if (!rune) return null;
-          const runeTile = worldToTile(rune.x, rune.y);
-          if (runeTile.x !== target.x || runeTile.y !== target.y) return null;
+        swapRune(target, newPosition, safePlayerPosition) {
+          const rune = this.runeAt(target);
+          if (!rune || !safePlayerPosition) return null;
           const oldPosition = [rune.x, rune.y];
           this.attachTarget(rune, false);
           rune.x = newPosition.x;
@@ -813,7 +855,7 @@
           this.runePosition[0] = rune.x;
           this.runePosition[1] = rune.y;
           this.attachTarget(rune, true);
-          return oldPosition;
+          return { oldPosition, playerPosition: safePlayerPosition };
         }
       }
 
@@ -902,7 +944,7 @@
 
       function castSpell() {
         if (state !== "PLAYING") return;
-        if (player.stanceCooldown > 0) {
+        if (player.spellCooldown > 0) {
           soundFX.play("fizzle");
           applyFizzlePenalty();
           return;
@@ -913,7 +955,7 @@
         const target = tileCenter(player.spellTargetTile.x, player.spellTargetTile.y);
         const spell = SPELLS[selectedSpell];
         player.castTimer = .42;
-        player.stanceCooldown = .9;
+        player.spellCooldown = SPELL_CAST_COOLDOWN;
         soundFX.play(["castEarth", "castFrost", "castVoid"][selectedSpell]);
         const start = {
           x: player.x + player.w / 2 + player.facing * 12,
@@ -965,7 +1007,10 @@
         const blockedByHazard = barrierHazard && barrierHazard.active &&
           start.x < barrierHazard.x && targetCenter.x > barrierHazard.x + barrierHazard.w &&
           bolt.stance !== barrier.bypassSpell;
-        const blocked = terrain.isSpellBlockedByWall(start, targetCenter, targetTile) || blockedByHazard;
+        const rune = bolt.stance === 2 ? terrain.runeAt(targetTile) : null;
+        const safeSwapPosition = rune ? terrain.findSafeSwapPosition(rune, player, realm) : null;
+        const blockedBySwap = !!rune && !safeSwapPosition;
+        const blocked = terrain.isSpellBlockedByWall(start, targetCenter, targetTile) || blockedByHazard || blockedBySwap;
         const energizedTargets = blocked ? [] : terrain.energizeTargetsAt(targetTile);
         let activated = energizedTargets.length > 0;
         let terrainAlterations = 0;
@@ -1002,18 +1047,18 @@
           });
           if (activated) soundFX.play("activate");
         } else if (!blocked) {
-          const runePosition = terrain.swapRune(targetTile, start);
-          if (runePosition) {
+          const swapResult = terrain.swapRune(targetTile, start, safeSwapPosition);
+          if (swapResult) {
             terrainAlterations++;
             activated = true;
-            player.x = Math.max(0, Math.min(W - player.w, runePosition[0] - player.w / 2));
-            player.y = Math.max(0, Math.min(H - player.h, runePosition[1] - player.h / 2));
+            player.x = swapResult.playerPosition.x;
+            player.y = swapResult.playerPosition.y;
             player.vx = 0;
             player.vy = 0;
             player.grounded = false;
             player.syncTiles(input.mouse);
             burst(start.x, start.y, spell.color, 24);
-            burst(runePosition[0], runePosition[1], spell.color, 24);
+            burst(swapResult.oldPosition[0], swapResult.oldPosition[1], spell.color, 24);
             soundFX.play("activate");
           }
         }
@@ -1160,6 +1205,7 @@
             if (platform[4] === -1) this.drawGround(platform);
             else this.drawStone(platform);
           }
+          for (const wall of stage.tileMap.permanentWalls || []) this.drawStone([...wall, -1]);
           this.drawCrackedWalls(stage.tileMap.crackedWalls || []);
           stage.hazards.forEach((hazard, index) => {
             if (terrain.bridges.has(index)) this.drawBridge(hazard);
@@ -1249,7 +1295,7 @@
         }
 
         drawStone([x, y, w, h, phase]) {
-          const active = phase === realm;
+          const active = phase === -1 || phase === realm;
           const base = phase === REALM.ember ? "#754342" : "#45445f";
           ctx.globalAlpha = active ? 1 : .24;
           rect(x, y, w, h, base);
@@ -1443,9 +1489,9 @@
           const targetsReady = terrain.energizedTargetCount === terrain.targets.length;
           const timerColor = stageTimeLeft < 15 ? "#ff8c70" : "#aaa1b1";
           text(`TARGETS ${terrain.energizedTargetCount}/${terrain.targets.length}   ·   ${level + 1} / ${levels.length}   ·   ${Math.ceil(stageTimeLeft)}s`, 34, 56, 11, targetsReady ? "#8dffc4" : timerColor, "left");
-          const cooldown = player.stanceCooldown > 0 ? `${player.stanceCooldown.toFixed(1)}s` : "READY";
+          const cooldown = player.spellCooldown > 0 ? `${player.spellCooldown.toFixed(1)}s` : "READY";
           text(`${SPELLS[selectedSpell].name} · F${facingTile.x + 1},${facingTile.y + 1} · ${cooldown}`, 34, 78, 10, SPELLS[selectedSpell].color, "left");
-          if (level === 0) text("EARTH: BREAK WALL → EARTH BRIDGE OR VOID SWAP", 34, 99, 9, "#d5c6a9", "left");
+          if (level === 0) text("EARTH: BREAK 1-TILE DOOR → BRIDGE OR VOID SWAP", 34, 99, 9, "#d5c6a9", "left");
           rect(778, 16, 164, 52, "#0b0c16cc");
           rect(791, 29, 18, 18, realm === REALM.ember ? "#ff9b59" : "#b9a2ff");
           text(realm === REALM.ember ? "EMBER REALM" : "MOON REALM", 820, 39, 12, "#eee5cf", "left");
@@ -1546,7 +1592,7 @@
           const target = tileCenter(tileX, tileY);
           ctx.strokeStyle = SPELLS[selectedSpell].color;
           ctx.lineWidth = 2;
-          ctx.globalAlpha = player.stanceCooldown > 0 ? .35 : .9;
+          ctx.globalAlpha = player.spellCooldown > 0 ? .35 : .9;
           ctx.strokeRect(tileX * TILE_SIZE + 2, tileY * TILE_SIZE + 2, TILE_SIZE - 4, TILE_SIZE - 4);
           rect(target.x - 2, target.y - 2, 4, 4, SPELLS[selectedSpell].color);
           ctx.strokeRect(target.x - 7, target.y - 7, 14, 14);
