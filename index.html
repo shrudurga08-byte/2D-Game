@@ -88,7 +88,7 @@
     <div class="frame">
       <canvas id="game" width="960" height="540" aria-label="Wizard Switch game"></canvas>
     </div>
-    <p class="controls"><strong>MOVE</strong> A / D or ← / → &nbsp;·&nbsp; <strong>JUMP</strong> W / ↑ &nbsp;·&nbsp; <strong>CROUCH</strong> S / ↓ &nbsp;·&nbsp; <strong>SPELL</strong> 1–3 / Q / F &nbsp;·&nbsp; <strong>CAST</strong> Space / click &nbsp;·&nbsp; <strong>REALM</strong> E / Shift &nbsp;·&nbsp; <strong>RESTART</strong> R</p>
+    <p class="controls"><strong>MOVE</strong> A / D or ← / → &nbsp;·&nbsp; <strong>JUMP</strong> W / ↑ &nbsp;·&nbsp; <strong>CROUCH</strong> S / ↓ &nbsp;·&nbsp; <strong>STANCE</strong> 1–3 / Q / F &nbsp;·&nbsp; <strong>CAST</strong> Space / click &nbsp;·&nbsp; <strong>REALM</strong> E / Shift &nbsp;·&nbsp; <strong>RESTART</strong> R</p>
   </main>
   <script>
     (() => {
@@ -106,9 +106,9 @@
       const GRAVITY = 1450;
       const REALM = { moon: 0, ember: 1 };
       const SPELLS = [
-        { name: "ARC SPARK", color: "#f4d77e" },
-        { name: "FROST SIGIL", color: "#9ce5f2" },
-        { name: "VEIL PULSE", color: "#c5a0ff" }
+        { name: "EARTH PULSE", color: "#ffc06d" },
+        { name: "FROST BIND", color: "#72e4f2" },
+        { name: "VOID SWAP", color: "#ef6fff" }
       ];
 
       function worldToTile(x, y) {
@@ -159,6 +159,7 @@
           this.facing = 1;
           this.crouching = false;
           this.castTimer = 0;
+          this.stanceCooldown = 0;
           this.tile = { x: 0, y: 0 };
           this.facingTile = { x: 1, y: 0 };
           this.spellTargetTile = { x: 1, y: 0 };
@@ -192,7 +193,8 @@
           this.grounded = false;
         }
 
-        update(dt, input, stage, realm) {
+        update(dt, input, stage, realm, effects) {
+          this.stanceCooldown = Math.max(0, this.stanceCooldown - dt);
           const left = input.isDown("ArrowLeft") || input.isDown("KeyA");
           const right = input.isDown("ArrowRight") || input.isDown("KeyD");
           const move = (right ? 1 : 0) - (left ? 1 : 0);
@@ -202,14 +204,23 @@
           if (move) this.facing = move;
           this.crouching = input.isDown("KeyS") || input.isDown("ArrowDown");
 
-          const solids = stage.platforms
+          const platforms = stage.platforms
             .filter(([, , , , phase]) => phase === -1 || phase === realm)
             .map(([x, y, w, h]) => ({ x, y, w, h }));
+          const walls = (stage.crackedWalls || [])
+            .filter((_, index) => !effects.brokenWalls.has(index))
+            .map(([x, y, w, h]) => ({ x, y, w, h }));
+          const bridges = [...effects.bridgedHazards].map(index => {
+            const [x, y, w] = stage.hazards[index];
+            return { x: x - 3, y: y - 2, w: w + 6, h: 10 };
+          });
+          const solids = [...platforms, ...walls, ...bridges];
           this.moveHorizontal(this.vx * dt, solids);
           this.vy = Math.min(720, this.vy + GRAVITY * dt);
           this.moveVertical(this.vy * dt, solids);
 
           const hazards = stage.hazards
+            .filter((_, index) => !effects.bridgedHazards.has(index) && !effects.frozenHazards.has(index))
             .filter(([, , , , phase]) => phase === realm)
             .map(([x, y, w, h]) => ({ x, y, w, h }));
           const hazardCandidates = gridCandidates(this, hazards);
@@ -323,7 +334,8 @@
             [332, 322, 158, 18, 1], [540, 385, 155, 18, 0],
             [738, 300, 150, 18, 1]
           ],
-          rune: [410, 278], portal: [874, 416], hazards: [[600, 456, 46, 22, 1]]
+          rune: [410, 278], portal: [874, 416], hazards: [[600, 456, 46, 22, 1]],
+          crackedWalls: [[430, 438, 30, 40]]
         },
         {
           name: "THE ASHEN GALLERY",
@@ -332,7 +344,8 @@
             [270, 300, 160, 18, 1], [476, 365, 150, 18, 0],
             [670, 285, 170, 18, 1]
           ],
-          rune: [340, 256], portal: [826, 401], hazards: [[520, 456, 52, 22, 0], [714, 456, 44, 22, 1]]
+          rune: [340, 256], portal: [826, 401], hazards: [[520, 456, 52, 22, 0], [714, 456, 44, 22, 1]],
+          crackedWalls: [[360, 438, 30, 40]]
         },
         {
           name: "THE STARLESS SPIRE",
@@ -341,7 +354,8 @@
             [300, 285, 150, 18, 0], [502, 360, 152, 18, 1],
             [714, 270, 150, 18, 0]
           ],
-          rune: [365, 241], portal: [860, 386], hazards: [[170, 456, 48, 22, 1], [560, 456, 48, 22, 0]]
+          rune: [365, 241], portal: [860, 386], hazards: [[170, 456, 48, 22, 1], [560, 456, 48, 22, 0]],
+          crackedWalls: [[430, 438, 30, 40]]
         }
       ];
 
@@ -356,6 +370,7 @@
       let particles = [];
       let spellEffects = [];
       let selectedSpell = 0;
+      let stageEffects = { bridgedHazards: new Set(), frozenHazards: new Map(), brokenWalls: new Set() };
       const player = new Player(70, 430, 25, 38);
 
       function startLevel() {
@@ -364,6 +379,7 @@
         runeTaken = false;
         particles = [];
         spellEffects = [];
+        stageEffects = { bridgedHazards: new Set(), frozenHazards: new Map(), brokenWalls: new Set() };
         selectedSpell = 0;
         state = "PLAYING";
         input.clear();
@@ -382,14 +398,67 @@
 
       function castSpell() {
         if (state !== "PLAYING") return;
+        if (player.stanceCooldown > 0) return;
         const targetTile = player.getSpellTargetTile(input.mouse);
         player.faceTowardTile(targetTile);
         player.syncTiles(input.mouse);
         const target = tileCenter(player.spellTargetTile.x, player.spellTargetTile.y);
         const spell = SPELLS[selectedSpell];
         player.castTimer = .42;
-        spellEffects.push({ x: target.x, y: target.y, color: spell.color, life: .65, maxLife: .65 });
+        player.stanceCooldown = .9;
+        spellEffects.push({ x: target.x, y: target.y, color: spell.color, stance: selectedSpell, life: .65, maxLife: .65 });
         burst(target.x, target.y, spell.color, 12);
+
+        const targetBounds = {
+          x: targetTile.x * TILE_SIZE,
+          y: targetTile.y * TILE_SIZE,
+          w: TILE_SIZE,
+          h: TILE_SIZE
+        };
+        const stage = stages[level];
+        if (selectedSpell === 0) {
+          const hazardIndex = stage.hazards.findIndex((hazard, index) =>
+            !stageEffects.bridgedHazards.has(index) &&
+            overlaps(targetBounds, { x: hazard[0], y: hazard[1], w: hazard[2], h: hazard[3] })
+          );
+          if (hazardIndex >= 0) {
+            stageEffects.bridgedHazards.add(hazardIndex);
+            const [x, y, w] = stage.hazards[hazardIndex];
+            burst(x + w / 2, y, spell.color, 18);
+          } else {
+            const wallIndex = stage.crackedWalls.findIndex((wall, index) =>
+              !stageEffects.brokenWalls.has(index) &&
+              overlaps(targetBounds, { x: wall[0], y: wall[1], w: wall[2], h: wall[3] })
+            );
+            if (wallIndex >= 0) {
+              stageEffects.brokenWalls.add(wallIndex);
+              const [x, y, w, h] = stage.crackedWalls[wallIndex];
+              burst(x + w / 2, y + h / 2, spell.color, 22);
+            }
+          }
+        } else if (selectedSpell === 1) {
+          stage.hazards.forEach((hazard, index) => {
+            if (overlaps(targetBounds, { x: hazard[0], y: hazard[1], w: hazard[2], h: hazard[3] })) {
+              stageEffects.frozenHazards.set(index, 4);
+            }
+          });
+        } else if (!runeTaken) {
+          const runeTile = worldToTile(stage.rune[0], stage.rune[1]);
+          if (runeTile.x === targetTile.x && runeTile.y === targetTile.y) {
+            const oldPosition = { x: player.x + player.w / 2, y: player.y + player.h / 2 };
+            const runePosition = { x: stage.rune[0], y: stage.rune[1] };
+            player.x = Math.max(0, Math.min(W - player.w, runePosition.x - player.w / 2));
+            player.y = Math.max(0, Math.min(H - player.h, runePosition.y - player.h / 2));
+            player.vx = 0;
+            player.vy = 0;
+            player.grounded = false;
+            stage.rune[0] = oldPosition.x;
+            stage.rune[1] = oldPosition.y;
+            player.syncTiles(input.mouse);
+            burst(oldPosition.x, oldPosition.y, spell.color, 24);
+            burst(runePosition.x, runePosition.y, spell.color, 24);
+          }
+        }
       }
 
       function handleInput() {
@@ -428,6 +497,10 @@
         pulse += dt;
         handleInput();
         player.castTimer = Math.max(0, player.castTimer - dt);
+        for (const [index, timeLeft] of stageEffects.frozenHazards) {
+          if (timeLeft <= dt) stageEffects.frozenHazards.delete(index);
+          else stageEffects.frozenHazards.set(index, timeLeft - dt);
+        }
         if (state === "LEVEL_CLEAR") {
           levelTimer -= dt;
           if (levelTimer <= 0) {
@@ -438,7 +511,7 @@
         if (state !== "PLAYING") return;
 
         const stage = stages[level];
-        if (!player.update(dt, input, stage, realm)) {
+        if (!player.update(dt, input, stage, realm, stageEffects)) {
           setState("LOSE");
           return;
         }
@@ -484,9 +557,12 @@
             if (platform[4] === -1) this.drawGround(platform);
             else this.drawStone(platform);
           }
-          for (const hazard of stage.hazards) {
-            if (hazard[4] === realm) this.drawChasm(hazard);
-          }
+          this.drawCrackedWalls(stage.crackedWalls);
+          stage.hazards.forEach((hazard, index) => {
+            if (stageEffects.bridgedHazards.has(index)) this.drawBridge(hazard);
+            else if (stageEffects.frozenHazards.has(index)) this.drawFrozenHazard(hazard);
+            else if (hazard[4] === realm) this.drawChasm(hazard);
+          });
           this.drawBriarVines();
           this.drawPortal(stage.portal);
           this.drawArcaneTarget(stage.rune);
@@ -626,6 +702,51 @@
           }
         }
 
+        drawBridge([x, y, w]) {
+          rect(x - 5, y - 3, w + 10, 11, "#322b30");
+          rect(x - 4, y - 4, w + 8, 4, "#ffc06d");
+          for (let plank = x; plank < x + w; plank += 12) {
+            rect(plank, y - 1, 9, 6, "#765843");
+            rect(plank + 1, y, 7, 2, "#c18a56");
+          }
+          rect(x - 2, y + 6, w + 4, 3, "#211d27");
+        }
+
+        drawFrozenHazard([x, y, w, h]) {
+          rect(x - 6, y - 7, w + 12, h + 13, "#17232f");
+          rect(x - 3, y - 4, w + 6, 4, "#76dce8");
+          rect(x + 2, y + 2, w - 4, h - 2, "#438fa6");
+          rect(x + 7, y + 5, w - 14, 4, "#b8f5f4");
+          for (let shard = x + 7; shard < x + w - 5; shard += 14) {
+            ctx.fillStyle = "#b8f5f4";
+            ctx.beginPath();
+            ctx.moveTo(shard, y + h);
+            ctx.lineTo(shard + 4, y + h - 8);
+            ctx.lineTo(shard + 8, y + h);
+            ctx.fill();
+          }
+        }
+
+        drawCrackedWalls(walls) {
+          walls.forEach(([x, y, w, h], index) => {
+            if (stageEffects.brokenWalls.has(index)) return;
+            rect(x - 2, y + h - 5, w + 4, 5, "#211f2b");
+            rect(x, y, w, h, "#45414c");
+            rect(x + 3, y + 3, w - 6, h - 6, "#625a60");
+            rect(x, y, w, 4, "#897a70");
+            rect(x + 8, y + 9, w - 16, 2, "#3b3842");
+            ctx.strokeStyle = "#28252e";
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            ctx.moveTo(x + w * .62, y + 3);
+            ctx.lineTo(x + w * .43, y + h * .38);
+            ctx.lineTo(x + w * .7, y + h * .58);
+            ctx.lineTo(x + w * .38, y + h - 4);
+            ctx.stroke();
+            rect(x + 4, y + h * .68, 6, 3, "#968477");
+          });
+        }
+
         drawWizard() {
           const casting = player.castTimer > 0;
           const castProgress = casting ? 1 - player.castTimer / .42 : 0;
@@ -707,7 +828,8 @@
           rect(18, 16, 340, 80, "#0b0c16cc");
           text(stages[level].name, 34, 35, 14, "#eadab2", "left");
           text(`RELIC ${runeTaken ? "CLAIMED" : "MISSING"}   ·   ${level + 1} / ${stages.length}`, 34, 56, 12, runeTaken ? "#f4d77e" : "#aaa1b1", "left");
-          text(`${SPELLS[selectedSpell].name} · P${tile.x + 1},${tile.y + 1} → F${facingTile.x + 1},${facingTile.y + 1}`, 34, 78, 11, SPELLS[selectedSpell].color, "left");
+          const cooldown = player.stanceCooldown > 0 ? `${player.stanceCooldown.toFixed(1)}s` : "READY";
+          text(`${SPELLS[selectedSpell].name} · F${facingTile.x + 1},${facingTile.y + 1} · ${cooldown}`, 34, 78, 10, SPELLS[selectedSpell].color, "left");
           rect(778, 16, 164, 52, "#0b0c16cc");
           rect(791, 29, 18, 18, realm === REALM.ember ? "#ff9b59" : "#b9a2ff");
           text(realm === REALM.ember ? "EMBER REALM" : "MOON REALM", 820, 39, 12, "#eee5cf", "left");
@@ -719,9 +841,10 @@
           const target = tileCenter(tileX, tileY);
           ctx.strokeStyle = SPELLS[selectedSpell].color;
           ctx.lineWidth = 2;
-          ctx.globalAlpha = .8;
+          ctx.globalAlpha = player.stanceCooldown > 0 ? .35 : .9;
           ctx.strokeRect(tileX * TILE_SIZE + 2, tileY * TILE_SIZE + 2, TILE_SIZE - 4, TILE_SIZE - 4);
           rect(target.x - 2, target.y - 2, 4, 4, SPELLS[selectedSpell].color);
+          ctx.strokeRect(target.x - 7, target.y - 7, 14, 14);
           ctx.globalAlpha = 1;
         }
 
@@ -731,9 +854,26 @@
             ctx.globalAlpha = Math.max(0, 1 - progress);
             ctx.strokeStyle = effect.color;
             ctx.lineWidth = 3;
-            ctx.beginPath();
-            ctx.arc(effect.x, effect.y, 5 + progress * 24, 0, Math.PI * 2);
-            ctx.stroke();
+            const radius = 5 + progress * 24;
+            if (effect.stance === 0) {
+              ctx.strokeRect(effect.x - radius, effect.y - radius, radius * 2, radius * 2);
+            } else if (effect.stance === 1) {
+              ctx.beginPath();
+              ctx.moveTo(effect.x, effect.y - radius);
+              ctx.lineTo(effect.x + radius, effect.y);
+              ctx.lineTo(effect.x, effect.y + radius);
+              ctx.lineTo(effect.x - radius, effect.y);
+              ctx.closePath();
+              ctx.stroke();
+            } else {
+              ctx.beginPath();
+              ctx.arc(effect.x, effect.y, radius, 0, Math.PI * 2);
+              ctx.moveTo(effect.x - radius - 5, effect.y);
+              ctx.lineTo(effect.x + radius + 5, effect.y);
+              ctx.moveTo(effect.x, effect.y - radius - 5);
+              ctx.lineTo(effect.x, effect.y + radius + 5);
+              ctx.stroke();
+            }
             rect(effect.x - 2, effect.y - 2, 4, 4, effect.color);
           }
           ctx.globalAlpha = 1;
