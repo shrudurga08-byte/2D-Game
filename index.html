@@ -122,6 +122,151 @@
         return { x: tileX * TILE_SIZE + TILE_SIZE / 2, y: tileY * TILE_SIZE + TILE_SIZE / 2 };
       }
 
+      function overlaps(a, b) {
+        return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+      }
+
+      function gridCandidates(bounds, colliders) {
+        const minX = Math.max(0, Math.floor(bounds.x / TILE_SIZE));
+        const minY = Math.max(0, Math.floor(bounds.y / TILE_SIZE));
+        const maxX = Math.min(WORLD_COLS - 1, Math.floor((bounds.x + bounds.w - 1) / TILE_SIZE));
+        const maxY = Math.min(WORLD_ROWS - 1, Math.floor((bounds.y + bounds.h - 1) / TILE_SIZE));
+        const candidates = new Set();
+        for (let tileY = minY; tileY <= maxY; tileY++) {
+          for (let tileX = minX; tileX <= maxX; tileX++) {
+            const cell = { x: tileX * TILE_SIZE, y: tileY * TILE_SIZE, w: TILE_SIZE, h: TILE_SIZE };
+            for (const collider of colliders) {
+              if (overlaps(cell, collider)) candidates.add(collider);
+            }
+          }
+        }
+        return [...candidates];
+      }
+
+      class Player {
+        constructor(x, y, w, h) {
+          this.w = w;
+          this.h = h;
+          this.reset(x, y);
+        }
+
+        reset(x, y) {
+          this.x = x;
+          this.y = y;
+          this.vx = 0;
+          this.vy = 0;
+          this.grounded = false;
+          this.facing = 1;
+          this.crouching = false;
+          this.castTimer = 0;
+          this.tile = { x: 0, y: 0 };
+          this.facingTile = { x: 1, y: 0 };
+          this.spellTargetTile = { x: 1, y: 0 };
+          this.syncTiles();
+        }
+
+        syncTiles(mouse) {
+          this.tile = worldToTile(this.x + this.w / 2, this.y + this.h / 2);
+          this.facingTile = {
+            x: Math.max(0, Math.min(WORLD_COLS - 1, this.tile.x + this.facing)),
+            y: this.tile.y
+          };
+          this.spellTargetTile = mouse && mouse.inside
+            ? { x: mouse.tileX, y: mouse.tileY }
+            : { ...this.facingTile };
+        }
+
+        getSpellTargetTile(mouse) {
+          this.syncTiles(mouse);
+          return { ...this.spellTargetTile };
+        }
+
+        faceTowardTile(tile) {
+          const target = tileCenter(tile.x, tile.y);
+          if (target.x !== this.x + this.w / 2) this.facing = target.x > this.x + this.w / 2 ? 1 : -1;
+        }
+
+        jump() {
+          if (!this.grounded) return;
+          this.vy = -540;
+          this.grounded = false;
+        }
+
+        update(dt, input, stage, realm) {
+          const left = input.isDown("ArrowLeft") || input.isDown("KeyA");
+          const right = input.isDown("ArrowRight") || input.isDown("KeyD");
+          const move = (right ? 1 : 0) - (left ? 1 : 0);
+          const targetSpeed = move * 230;
+          const rate = move ? 1350 : 1800;
+          this.vx += Math.max(-rate * dt, Math.min(rate * dt, targetSpeed - this.vx));
+          if (move) this.facing = move;
+          this.crouching = input.isDown("KeyS") || input.isDown("ArrowDown");
+
+          const solids = stage.platforms
+            .filter(([, , , , phase]) => phase === -1 || phase === realm)
+            .map(([x, y, w, h]) => ({ x, y, w, h }));
+          this.moveHorizontal(this.vx * dt, solids);
+          this.vy = Math.min(720, this.vy + GRAVITY * dt);
+          this.moveVertical(this.vy * dt, solids);
+
+          const hazards = stage.hazards
+            .filter(([, , , , phase]) => phase === realm)
+            .map(([x, y, w, h]) => ({ x, y, w, h }));
+          const hazardCandidates = gridCandidates(this, hazards);
+          this.syncTiles(input.mouse);
+          return !hazardCandidates.some(hazard => overlaps(this, hazard));
+        }
+
+        moveHorizontal(distance, solids) {
+          const previousX = this.x;
+          const swept = {
+            x: Math.min(previousX, previousX + distance),
+            y: this.y,
+            w: this.w + Math.abs(distance),
+            h: this.h
+          };
+          this.x += distance;
+          for (const solid of gridCandidates(swept, solids)) {
+            if (this.y >= solid.y + solid.h || this.y + this.h <= solid.y || !overlaps(this, solid)) continue;
+            if (distance > 0 && previousX + this.w <= solid.x + 1) this.x = Math.min(this.x, solid.x - this.w);
+            else if (distance < 0 && previousX >= solid.x + solid.w - 1) this.x = Math.max(this.x, solid.x + solid.w);
+            this.vx = 0;
+          }
+          if (this.x < 0) { this.x = 0; this.vx = 0; }
+          if (this.x + this.w > W) { this.x = W - this.w; this.vx = 0; }
+        }
+
+        moveVertical(distance, solids) {
+          const previousY = this.y;
+          const previousBottom = previousY + this.h;
+          const swept = {
+            x: this.x,
+            y: Math.min(previousY, previousY + distance),
+            w: this.w,
+            h: this.h + Math.abs(distance)
+          };
+          this.y += distance;
+          this.grounded = false;
+          for (const solid of gridCandidates(swept, solids)) {
+            if (this.x >= solid.x + solid.w || this.x + this.w <= solid.x) continue;
+            if (distance >= 0 && previousBottom <= solid.y + 1 && this.y + this.h >= solid.y) {
+              this.y = solid.y - this.h;
+              this.vy = 0;
+              this.grounded = true;
+            } else if (distance < 0 && previousY >= solid.y + solid.h - 1 && this.y <= solid.y + solid.h) {
+              this.y = solid.y + solid.h;
+              this.vy = 0;
+            }
+          }
+          if (this.y < 0) { this.y = 0; this.vy = 0; }
+          if (this.y + this.h > H) {
+            this.y = H - this.h;
+            this.vy = 0;
+            this.grounded = true;
+          }
+        }
+      }
+
       class InputManager {
         constructor(target) {
           this.keys = new Set();
@@ -211,21 +356,15 @@
       let particles = [];
       let spellEffects = [];
       let selectedSpell = 0;
-      const player = { x: 70, y: 430, w: 25, h: 38, vx: 0, vy: 0, grounded: false, facing: 1, castTimer: 0 };
+      const player = new Player(70, 430, 25, 38);
 
       function startLevel() {
-        player.x = 70;
-        player.y = 430;
-        player.vx = 0;
-        player.vy = 0;
-        player.grounded = false;
-        player.castTimer = 0;
+        player.reset(70, 430);
         realm = REALM.moon;
         runeTaken = false;
         particles = [];
         spellEffects = [];
         selectedSpell = 0;
-        player.crouching = false;
         state = "PLAYING";
         input.clear();
       }
@@ -243,10 +382,12 @@
 
       function castSpell() {
         if (state !== "PLAYING") return;
-        const target = tileCenter(input.mouse.tileX, input.mouse.tileY);
+        const targetTile = player.getSpellTargetTile(input.mouse);
+        player.faceTowardTile(targetTile);
+        player.syncTiles(input.mouse);
+        const target = tileCenter(player.spellTargetTile.x, player.spellTargetTile.y);
         const spell = SPELLS[selectedSpell];
         player.castTimer = .42;
-        player.facing = target.x >= player.x + player.w / 2 ? 1 : -1;
         spellEffects.push({ x: target.x, y: target.y, color: spell.color, life: .65, maxLife: .65 });
         burst(target.x, target.y, spell.color, 12);
       }
@@ -271,10 +412,7 @@
         if (input.wasPressed("KeyF")) selectedSpell = (selectedSpell + 1) % SPELLS.length;
         if (input.wasPressed("KeyE") || input.wasPressed("ShiftLeft") || input.wasPressed("ShiftRight")) switchRealm();
         if (input.wasPressed("Space")) castSpell();
-        if ((input.wasPressed("KeyW") || input.wasPressed("ArrowUp")) && player.grounded) {
-          player.vy = -540;
-          player.grounded = false;
-        }
+        if (input.wasPressed("KeyW") || input.wasPressed("ArrowUp")) player.jump();
       }
 
       function burst(x, y, color, count) {
@@ -299,41 +437,14 @@
         }
         if (state !== "PLAYING") return;
 
-        const left = input.isDown("ArrowLeft") || input.isDown("KeyA");
-        const right = input.isDown("ArrowRight") || input.isDown("KeyD");
-        const move = (right ? 1 : 0) - (left ? 1 : 0);
-        const target = move * 230;
-        player.vx += (target - player.vx) * Math.min(1, dt * (move ? 12 : 15));
-        if (move) player.facing = move;
-        player.crouching = input.isDown("KeyS") || input.isDown("ArrowDown");
-
-        player.vy = Math.min(720, player.vy + GRAVITY * dt);
-        player.x += player.vx * dt;
-        player.x = Math.max(0, Math.min(W - player.w, player.x));
-        const oldBottom = player.y + player.h;
-        player.y += player.vy * dt;
-        player.grounded = false;
-        for (const [x, y, w, h, phase] of stages[level].platforms) {
-          if ((phase === -1 || phase === realm) && player.vy >= 0 &&
-              oldBottom <= y + 3 && player.y + player.h >= y &&
-              player.x + player.w > x && player.x < x + w) {
-            player.y = y - player.h;
-            player.vy = 0;
-            player.grounded = true;
-          }
-        }
-        if (player.y > H + 40) setState("LOSE");
-
         const stage = stages[level];
+        if (!player.update(dt, input, stage, realm)) {
+          setState("LOSE");
+          return;
+        }
         if (!runeTaken && Math.hypot(player.x + player.w / 2 - stage.rune[0], player.y + player.h / 2 - stage.rune[1]) < 30) {
           runeTaken = true;
           burst(stage.rune[0], stage.rune[1], "#f4d77e", 24);
-        }
-        for (const [x, y, w, h, phase] of stage.hazards) {
-          if (phase === realm && player.x + player.w > x && player.x < x + w && player.y + player.h > y && player.y < y + h) {
-            setState("LOSE");
-            break;
-          }
         }
         const [px, py] = stage.portal;
         if (runeTaken && player.x + player.w > px && player.x < px + 48 && player.y + player.h > py && player.y < py + 62) {
@@ -592,19 +703,19 @@
         }
 
         drawHud() {
-          const playerTile = worldToTile(player.x + player.w / 2, player.y + player.h / 2);
+          const { tile, facingTile } = player;
           rect(18, 16, 340, 80, "#0b0c16cc");
           text(stages[level].name, 34, 35, 14, "#eadab2", "left");
           text(`RELIC ${runeTaken ? "CLAIMED" : "MISSING"}   ·   ${level + 1} / ${stages.length}`, 34, 56, 12, runeTaken ? "#f4d77e" : "#aaa1b1", "left");
-          text(`${SPELLS[selectedSpell].name}   ·   TILE ${playerTile.x + 1},${playerTile.y + 1}`, 34, 78, 11, SPELLS[selectedSpell].color, "left");
+          text(`${SPELLS[selectedSpell].name} · P${tile.x + 1},${tile.y + 1} → F${facingTile.x + 1},${facingTile.y + 1}`, 34, 78, 11, SPELLS[selectedSpell].color, "left");
           rect(778, 16, 164, 52, "#0b0c16cc");
           rect(791, 29, 18, 18, realm === REALM.ember ? "#ff9b59" : "#b9a2ff");
           text(realm === REALM.ember ? "EMBER REALM" : "MOON REALM", 820, 39, 12, "#eee5cf", "left");
         }
 
         drawTargetTile() {
-          if (!input.mouse.inside || state !== "PLAYING") return;
-          const { tileX, tileY } = input.mouse;
+          if (state !== "PLAYING") return;
+          const { x: tileX, y: tileY } = player.spellTargetTile;
           const target = tileCenter(tileX, tileY);
           ctx.strokeStyle = SPELLS[selectedSpell].color;
           ctx.lineWidth = 2;
