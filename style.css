@@ -1,0 +1,100 @@
+:root {
+      color-scheme: dark;
+      font-family: Georgia, "Times New Roman", serif;
+      background: #100e18;
+      color: #eee5cf;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      min-height: 100vh;
+      margin: 0;
+      display: grid;
+      place-items: center;
+      overflow: hidden;
+      background:
+        radial-gradient(ellipse at 50% 42%, rgba(71, 48, 87, .28), transparent 58%),
+        linear-gradient(135deg, #100e18, #171321 52%, #0c1118);
+    }
+
+    .game-shell {
+      width: 100%;
+      display: grid;
+      justify-items: center;
+      gap: 12px;
+      padding: 18px;
+    }
+
+    .game-title {
+      margin: 0;
+      color: #e8d8ae;
+      font-size: clamp(18px, 2.5vw, 26px);
+      font-weight: 700;
+      letter-spacing: .22em;
+      text-align: center;
+      text-shadow: 0 2px 18px #9c67bd55;
+    }
+
+    .frame {
+      position: relative;
+      width: min(960px, calc(100vw - 36px), calc((100vh - 108px) * 16 / 9));
+      aspect-ratio: 16 / 9;
+      padding: 7px;
+      border: 1px solid #806849;
+      background: linear-gradient(145deg, #392d32, #191620 32%, #312735);
+      box-shadow: 0 0 0 3px #100e18, 0 0 0 4px #4e4039, 0 22px 65px #000a;
+    }
+
+    .sound-toggle {
+      position: absolute;
+      z-index: 2;
+      top: -12px;
+      right: -10px;
+      padding: 6px 9px;
+      border: 1px solid #9a805d;
+      border-radius: 3px;
+      background: #171321;
+      color: #e8d8ae;
+      font: 700 10px/1 "Segoe UI", sans-serif;
+      letter-spacing: .1em;
+      cursor: pointer;
+    }
+
+    .sound-toggle:hover, .sound-toggle:focus-visible {
+      border-color: #e8d8ae;
+      outline: none;
+      box-shadow: 0 0 12px #c5a0ff66;
+    }
+
+    .sound-toggle:disabled {
+      color: #817b83;
+      cursor: not-allowed;
+    }
+
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      background: #111321;
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+    }
+
+    .controls {
+      margin: 0;
+      color: #b6a995;
+      font: 12px/1.5 "Segoe UI", sans-serif;
+      letter-spacing: .06em;
+      text-align: center;
+      max-width: 960px;
+    }
+
+    .controls strong { color: #e2c985; font-weight: 600; }
+
+    @media (max-height: 420px) {
+      .game-shell { gap: 6px; padding: 8px; }
+      .game-title { font-size: 15px; }
+      .controls { font-size: 10px; }
+      .frame { width: min(960px, calc(100vw - 24px), calc((100vh - 62px) * 16 / 9)); }
+    }
