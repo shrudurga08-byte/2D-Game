@@ -126,23 +126,6 @@
         return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
       }
 
-      function gridCandidates(bounds, colliders) {
-        const minX = Math.max(0, Math.floor(bounds.x / TILE_SIZE));
-        const minY = Math.max(0, Math.floor(bounds.y / TILE_SIZE));
-        const maxX = Math.min(WORLD_COLS - 1, Math.floor((bounds.x + bounds.w - 1) / TILE_SIZE));
-        const maxY = Math.min(WORLD_ROWS - 1, Math.floor((bounds.y + bounds.h - 1) / TILE_SIZE));
-        const candidates = new Set();
-        for (let tileY = minY; tileY <= maxY; tileY++) {
-          for (let tileX = minX; tileX <= maxX; tileX++) {
-            const cell = { x: tileX * TILE_SIZE, y: tileY * TILE_SIZE, w: TILE_SIZE, h: TILE_SIZE };
-            for (const collider of colliders) {
-              if (overlaps(cell, collider)) candidates.add(collider);
-            }
-          }
-        }
-        return [...candidates];
-      }
-
       class Player {
         constructor(x, y, w, h) {
           this.w = w;
@@ -193,7 +176,7 @@
           this.grounded = false;
         }
 
-        update(dt, input, stage, realm, effects) {
+        update(dt, input, terrain, realm) {
           this.stanceCooldown = Math.max(0, this.stanceCooldown - dt);
           const left = input.isDown("ArrowLeft") || input.isDown("KeyA");
           const right = input.isDown("ArrowRight") || input.isDown("KeyD");
@@ -204,31 +187,16 @@
           if (move) this.facing = move;
           this.crouching = input.isDown("KeyS") || input.isDown("ArrowDown");
 
-          const platforms = stage.platforms
-            .filter(([, , , , phase]) => phase === -1 || phase === realm)
-            .map(([x, y, w, h]) => ({ x, y, w, h }));
-          const walls = (stage.crackedWalls || [])
-            .filter((_, index) => !effects.brokenWalls.has(index))
-            .map(([x, y, w, h]) => ({ x, y, w, h }));
-          const bridges = [...effects.bridgedHazards].map(index => {
-            const [x, y, w] = stage.hazards[index];
-            return { x: x - 3, y: y - 2, w: w + 6, h: 10 };
-          });
-          const solids = [...platforms, ...walls, ...bridges];
-          this.moveHorizontal(this.vx * dt, solids);
+          this.moveHorizontal(this.vx * dt, terrain, realm);
           this.vy = Math.min(720, this.vy + GRAVITY * dt);
-          this.moveVertical(this.vy * dt, solids);
+          this.moveVertical(this.vy * dt, terrain, realm);
 
-          const hazards = stage.hazards
-            .filter((_, index) => !effects.bridgedHazards.has(index) && !effects.frozenHazards.has(index))
-            .filter(([, , , , phase]) => phase === realm)
-            .map(([x, y, w, h]) => ({ x, y, w, h }));
-          const hazardCandidates = gridCandidates(this, hazards);
+          const hazardCandidates = terrain.getHazardColliders(this, realm);
           this.syncTiles(input.mouse);
           return !hazardCandidates.some(hazard => overlaps(this, hazard));
         }
 
-        moveHorizontal(distance, solids) {
+        moveHorizontal(distance, terrain, realm) {
           const previousX = this.x;
           const swept = {
             x: Math.min(previousX, previousX + distance),
@@ -237,7 +205,7 @@
             h: this.h
           };
           this.x += distance;
-          for (const solid of gridCandidates(swept, solids)) {
+          for (const solid of terrain.getSolidColliders(swept, realm)) {
             if (this.y >= solid.y + solid.h || this.y + this.h <= solid.y || !overlaps(this, solid)) continue;
             if (distance > 0 && previousX + this.w <= solid.x + 1) this.x = Math.min(this.x, solid.x - this.w);
             else if (distance < 0 && previousX >= solid.x + solid.w - 1) this.x = Math.max(this.x, solid.x + solid.w);
@@ -247,7 +215,7 @@
           if (this.x + this.w > W) { this.x = W - this.w; this.vx = 0; }
         }
 
-        moveVertical(distance, solids) {
+        moveVertical(distance, terrain, realm) {
           const previousY = this.y;
           const previousBottom = previousY + this.h;
           const swept = {
@@ -258,7 +226,7 @@
           };
           this.y += distance;
           this.grounded = false;
-          for (const solid of gridCandidates(swept, solids)) {
+          for (const solid of terrain.getSolidColliders(swept, realm)) {
             if (this.x >= solid.x + solid.w || this.x + this.w <= solid.x) continue;
             if (distance >= 0 && previousBottom <= solid.y + 1 && this.y + this.h >= solid.y) {
               this.y = solid.y - this.h;
@@ -359,6 +327,221 @@
         }
       ];
 
+      class TerrainManager {
+        constructor(cols, rows) {
+          this.cols = cols;
+          this.rows = rows;
+          this.grid = [];
+          this.colliders = [];
+          this.hazards = [];
+          this.walls = [];
+          this.bridges = new Map();
+          this.frozenHazards = new Map();
+          this.brokenWalls = new Set();
+          this.runePosition = null;
+          this.revision = 0;
+          this.load(stages[0]);
+        }
+
+        makeGrid() {
+          return Array.from({ length: this.rows }, () =>
+            Array.from({ length: this.cols }, () => ({
+              type: "empty",
+              solid: false,
+              hazard: false,
+              alterHistory: [],
+              solidColliders: [],
+              hazardColliders: [],
+              rune: false,
+              bridged: false,
+              rubble: false
+            }))
+          );
+        }
+
+        load(stage) {
+          this.grid = this.makeGrid();
+          this.colliders = [];
+          this.hazards = [];
+          this.walls = [];
+          this.bridges = new Map();
+          this.frozenHazards = new Map();
+          this.brokenWalls = new Set();
+          this.revision = 0;
+          this.runePosition = [...stage.rune];
+          for (const [x, y, w, h, phase] of stage.platforms) {
+            this.addCollider({ x, y, w, h, kind: phase === -1 ? "ground" : "stone", phase, solid: true });
+          }
+          for (const wall of stage.crackedWalls || []) {
+            this.walls.push(this.addCollider({ x: wall[0], y: wall[1], w: wall[2], h: wall[3], kind: "crackedWall", solid: true }));
+          }
+          stage.hazards.forEach(([x, y, w, h, phase], index) => {
+            this.hazards.push(this.addCollider({ x, y, w, h, kind: "lava", phase, hazard: true, index }));
+          });
+          this.setRuneCell(this.runePosition, true);
+        }
+
+        cellsFor(bounds) {
+          const minX = Math.max(0, Math.floor(bounds.x / TILE_SIZE));
+          const minY = Math.max(0, Math.floor(bounds.y / TILE_SIZE));
+          const maxX = Math.min(this.cols - 1, Math.floor((bounds.x + bounds.w - .001) / TILE_SIZE));
+          const maxY = Math.min(this.rows - 1, Math.floor((bounds.y + bounds.h - .001) / TILE_SIZE));
+          const result = [];
+          for (let y = minY; y <= maxY; y++) {
+            for (let x = minX; x <= maxX; x++) {
+              const cellBounds = { x: x * TILE_SIZE, y: y * TILE_SIZE, w: TILE_SIZE, h: TILE_SIZE };
+              if (overlaps(bounds, cellBounds)) result.push({ x, y, cell: this.grid[y][x] });
+            }
+          }
+          return result;
+        }
+
+        addCollider(collider) {
+          collider.active = true;
+          collider.cells = this.cellsFor(collider).map(({ x, y, cell }) => {
+            if (collider.solid) cell.solidColliders.push(collider);
+            if (collider.hazard) cell.hazardColliders.push(collider);
+            this.refreshCell(cell);
+            return { x, y, cell };
+          });
+          this.colliders.push(collider);
+          return collider;
+        }
+
+        refreshCell(cell) {
+          cell.solid = cell.solidColliders.some(collider => collider.active);
+          cell.hazard = cell.hazardColliders.some(collider => collider.active);
+          const activeSolid = cell.solidColliders.find(collider => collider.active);
+          if (cell.bridged) cell.type = "bridge";
+          else if (cell.hazardColliders.some(collider => collider.frozen)) cell.type = "frozen";
+          else if (cell.rune) cell.type = "rune";
+          else if (cell.solidColliders.some(collider => collider.kind === "crackedWall" && collider.active)) cell.type = "crackedWall";
+          else if (cell.hazard) cell.type = "lava";
+          else if (cell.rubble) cell.type = "rubble";
+          else cell.type = activeSolid ? activeSolid.kind : "empty";
+        }
+
+        mutateTile(x, y, action, change) {
+          const tile = this.getTile(x, y);
+          if (!tile) return null;
+          const from = tile.type;
+          change(tile);
+          this.refreshCell(tile);
+          this.revision++;
+          tile.alterHistory.push({ action, from, to: tile.type, revision: this.revision });
+          return tile;
+        }
+
+        getTile(x, y) {
+          return x >= 0 && x < this.cols && y >= 0 && y < this.rows ? this.grid[y][x] : null;
+        }
+
+        query(bounds, property, accepts) {
+          const found = new Set();
+          for (const { cell } of this.cellsFor(bounds)) {
+            if (!cell[property]) continue;
+            const colliders = property === "solid" ? cell.solidColliders : cell.hazardColliders;
+            for (const collider of colliders) {
+              if (collider.active && accepts(collider)) found.add(collider);
+            }
+          }
+          return [...found];
+        }
+
+        getSolidColliders(bounds, realm) {
+          return this.query(bounds, "solid", collider => collider.phase === -1 || collider.phase === undefined || collider.phase === realm);
+        }
+
+        getHazardColliders(bounds, realm) {
+          return this.query(bounds, "hazard", collider => collider.phase === realm);
+        }
+
+        tileBounds(tile) {
+          return { x: tile.x * TILE_SIZE, y: tile.y * TILE_SIZE, w: TILE_SIZE, h: TILE_SIZE };
+        }
+
+        findHazardAt(tile) {
+          const bounds = this.tileBounds(tile);
+          return this.hazards.findIndex(hazard => hazard.active && overlaps(bounds, hazard));
+        }
+
+        bridgeHazard(index, tile) {
+          const hazard = this.hazards[index];
+          if (!hazard || !hazard.active) return false;
+          hazard.active = false;
+          this.mutateTile(tile.x, tile.y, "raise-bridge", cell => { cell.bridged = true; });
+          const bridge = this.addCollider({
+            x: tile.x * TILE_SIZE,
+            y: hazard.y - 4,
+            w: TILE_SIZE,
+            h: 10,
+            kind: "bridge",
+            solid: true
+          });
+          this.bridges.set(index, bridge);
+          for (const entry of hazard.cells) {
+            if (entry.x === tile.x && entry.y === tile.y) continue;
+            this.mutateTile(entry.x, entry.y, "bridge-chasm", cell => { cell.hazard = false; });
+          }
+          return true;
+        }
+
+        freezeHazard(index, duration) {
+          const hazard = this.hazards[index];
+          if (!hazard || !hazard.active) return false;
+          hazard.active = false;
+          hazard.frozen = true;
+          this.frozenHazards.set(index, duration);
+          for (const entry of hazard.cells) {
+            this.mutateTile(entry.x, entry.y, "freeze-hazard", cell => { cell.hazard = false; });
+          }
+          return true;
+        }
+
+        breakWall(index) {
+          const wall = this.walls[index];
+          if (!wall || !wall.active) return false;
+          wall.active = false;
+          this.brokenWalls.add(index);
+          for (const entry of wall.cells) {
+            this.mutateTile(entry.x, entry.y, "break-cracked-wall", cell => { cell.rubble = true; });
+          }
+          return true;
+        }
+
+        update(dt) {
+          for (const [index, timeLeft] of this.frozenHazards) {
+            if (timeLeft > dt) {
+              this.frozenHazards.set(index, timeLeft - dt);
+              continue;
+            }
+            this.frozenHazards.delete(index);
+            const hazard = this.hazards[index];
+            hazard.active = true;
+            hazard.frozen = false;
+            for (const entry of hazard.cells) {
+              this.mutateTile(entry.x, entry.y, "thaw-hazard", cell => { cell.hazard = true; });
+            }
+          }
+        }
+
+        setRuneCell(position, present) {
+          const tile = worldToTile(position[0], position[1]);
+          this.mutateTile(tile.x, tile.y, present ? "place-rune" : "move-rune", cell => { cell.rune = present; });
+        }
+
+        swapRune(target, newPosition) {
+          const runeTile = worldToTile(this.runePosition[0], this.runePosition[1]);
+          if (runeTile.x !== target.x || runeTile.y !== target.y) return null;
+          const oldPosition = [...this.runePosition];
+          this.setRuneCell(oldPosition, false);
+          this.runePosition[0] = newPosition.x;
+          this.runePosition[1] = newPosition.y;
+          this.setRuneCell(this.runePosition, true);
+          return oldPosition;
+        }
+      }
+
       let state = "MENU";
       let level = 0;
       let realm = REALM.moon;
@@ -370,7 +553,7 @@
       let particles = [];
       let spellEffects = [];
       let selectedSpell = 0;
-      let stageEffects = { bridgedHazards: new Set(), frozenHazards: new Map(), brokenWalls: new Set() };
+      const terrain = new TerrainManager(WORLD_COLS, WORLD_ROWS);
       const player = new Player(70, 430, 25, 38);
 
       function startLevel() {
@@ -379,7 +562,7 @@
         runeTaken = false;
         particles = [];
         spellEffects = [];
-        stageEffects = { bridgedHazards: new Set(), frozenHazards: new Map(), brokenWalls: new Set() };
+        terrain.load(stages[level]);
         selectedSpell = 0;
         state = "PLAYING";
         input.clear();
@@ -417,46 +600,35 @@
         };
         const stage = stages[level];
         if (selectedSpell === 0) {
-          const hazardIndex = stage.hazards.findIndex((hazard, index) =>
-            !stageEffects.bridgedHazards.has(index) &&
-            overlaps(targetBounds, { x: hazard[0], y: hazard[1], w: hazard[2], h: hazard[3] })
-          );
+          const hazardIndex = terrain.hazards.findIndex(hazard => hazard.active && overlaps(targetBounds, hazard));
           if (hazardIndex >= 0) {
-            stageEffects.bridgedHazards.add(hazardIndex);
+            terrain.bridgeHazard(hazardIndex, targetTile);
             const [x, y, w] = stage.hazards[hazardIndex];
             burst(x + w / 2, y, spell.color, 18);
           } else {
-            const wallIndex = stage.crackedWalls.findIndex((wall, index) =>
-              !stageEffects.brokenWalls.has(index) &&
-              overlaps(targetBounds, { x: wall[0], y: wall[1], w: wall[2], h: wall[3] })
-            );
+            const wallIndex = terrain.walls.findIndex(wall => wall.active && overlaps(targetBounds, wall));
             if (wallIndex >= 0) {
-              stageEffects.brokenWalls.add(wallIndex);
+              terrain.breakWall(wallIndex);
               const [x, y, w, h] = stage.crackedWalls[wallIndex];
               burst(x + w / 2, y + h / 2, spell.color, 22);
             }
           }
         } else if (selectedSpell === 1) {
-          stage.hazards.forEach((hazard, index) => {
-            if (overlaps(targetBounds, { x: hazard[0], y: hazard[1], w: hazard[2], h: hazard[3] })) {
-              stageEffects.frozenHazards.set(index, 4);
-            }
+          terrain.hazards.forEach((hazard, index) => {
+            if (hazard.active && overlaps(targetBounds, hazard)) terrain.freezeHazard(index, 4);
           });
         } else if (!runeTaken) {
-          const runeTile = worldToTile(stage.rune[0], stage.rune[1]);
-          if (runeTile.x === targetTile.x && runeTile.y === targetTile.y) {
-            const oldPosition = { x: player.x + player.w / 2, y: player.y + player.h / 2 };
-            const runePosition = { x: stage.rune[0], y: stage.rune[1] };
-            player.x = Math.max(0, Math.min(W - player.w, runePosition.x - player.w / 2));
-            player.y = Math.max(0, Math.min(H - player.h, runePosition.y - player.h / 2));
+          const oldPosition = { x: player.x + player.w / 2, y: player.y + player.h / 2 };
+          const runePosition = terrain.swapRune(targetTile, oldPosition);
+          if (runePosition) {
+            player.x = Math.max(0, Math.min(W - player.w, runePosition[0] - player.w / 2));
+            player.y = Math.max(0, Math.min(H - player.h, runePosition[1] - player.h / 2));
             player.vx = 0;
             player.vy = 0;
             player.grounded = false;
-            stage.rune[0] = oldPosition.x;
-            stage.rune[1] = oldPosition.y;
             player.syncTiles(input.mouse);
             burst(oldPosition.x, oldPosition.y, spell.color, 24);
-            burst(runePosition.x, runePosition.y, spell.color, 24);
+            burst(runePosition[0], runePosition[1], spell.color, 24);
           }
         }
       }
@@ -497,10 +669,7 @@
         pulse += dt;
         handleInput();
         player.castTimer = Math.max(0, player.castTimer - dt);
-        for (const [index, timeLeft] of stageEffects.frozenHazards) {
-          if (timeLeft <= dt) stageEffects.frozenHazards.delete(index);
-          else stageEffects.frozenHazards.set(index, timeLeft - dt);
-        }
+        terrain.update(dt);
         if (state === "LEVEL_CLEAR") {
           levelTimer -= dt;
           if (levelTimer <= 0) {
@@ -511,13 +680,14 @@
         if (state !== "PLAYING") return;
 
         const stage = stages[level];
-        if (!player.update(dt, input, stage, realm, stageEffects)) {
+        if (!player.update(dt, input, terrain, realm)) {
           setState("LOSE");
           return;
         }
-        if (!runeTaken && Math.hypot(player.x + player.w / 2 - stage.rune[0], player.y + player.h / 2 - stage.rune[1]) < 30) {
+        const [runeX, runeY] = terrain.runePosition;
+        if (!runeTaken && Math.hypot(player.x + player.w / 2 - runeX, player.y + player.h / 2 - runeY) < 30) {
           runeTaken = true;
-          burst(stage.rune[0], stage.rune[1], "#f4d77e", 24);
+          burst(runeX, runeY, "#f4d77e", 24);
         }
         const [px, py] = stage.portal;
         if (runeTaken && player.x + player.w > px && player.x < px + 48 && player.y + player.h > py && player.y < py + 62) {
@@ -559,13 +729,13 @@
           }
           this.drawCrackedWalls(stage.crackedWalls);
           stage.hazards.forEach((hazard, index) => {
-            if (stageEffects.bridgedHazards.has(index)) this.drawBridge(hazard);
-            else if (stageEffects.frozenHazards.has(index)) this.drawFrozenHazard(hazard);
+            if (terrain.bridges.has(index)) this.drawBridge(hazard);
+            else if (terrain.frozenHazards.has(index)) this.drawFrozenHazard(hazard);
             else if (hazard[4] === realm) this.drawChasm(hazard);
           });
           this.drawBriarVines();
           this.drawPortal(stage.portal);
-          this.drawArcaneTarget(stage.rune);
+          this.drawArcaneTarget(terrain.runePosition);
           this.drawSpellEffects();
           this.drawTargetTile();
           this.drawParticles();
@@ -729,7 +899,7 @@
 
         drawCrackedWalls(walls) {
           walls.forEach(([x, y, w, h], index) => {
-            if (stageEffects.brokenWalls.has(index)) return;
+            if (terrain.brokenWalls.has(index)) return;
             rect(x - 2, y + h - 5, w + 4, 5, "#211f2b");
             rect(x, y, w, h, "#45414c");
             rect(x + 3, y + 3, w - 6, h - 6, "#625a60");
