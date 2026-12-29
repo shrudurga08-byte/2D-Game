@@ -490,7 +490,7 @@
             [332, 322, 158, 18, 1], [540, 385, 155, 18, 0],
             [738, 300, 150, 18, 1]
           ],
-          rune: [410, 278], portal: [874, 416], hazards: [[600, 456, 46, 22, 1]],
+          rune: [410, 278], arcaneTargets: [[410, 278]], portal: [874, 416], hazards: [[600, 456, 46, 22, 1]],
           crackedWalls: [[430, 438, 30, 40]]
         },
         {
@@ -500,7 +500,7 @@
             [270, 300, 160, 18, 1], [476, 365, 150, 18, 0],
             [670, 285, 170, 18, 1]
           ],
-          rune: [340, 256], portal: [826, 401], hazards: [[520, 456, 52, 22, 0], [714, 456, 44, 22, 1]],
+          rune: [340, 256], arcaneTargets: [[340, 256]], portal: [826, 401], hazards: [[520, 456, 52, 22, 0], [714, 456, 44, 22, 1]],
           crackedWalls: [[360, 438, 30, 40]]
         },
         {
@@ -510,7 +510,7 @@
             [300, 285, 150, 18, 0], [502, 360, 152, 18, 1],
             [714, 270, 150, 18, 0]
           ],
-          rune: [365, 241], portal: [860, 386], hazards: [[170, 456, 48, 22, 1], [560, 456, 48, 22, 0]],
+          rune: [365, 241], arcaneTargets: [[365, 241]], portal: [860, 386], hazards: [[170, 456, 48, 22, 1], [560, 456, 48, 22, 0]],
           crackedWalls: [[430, 438, 30, 40]]
         }
       ];
@@ -526,6 +526,7 @@
           this.bridges = new Map();
           this.frozenHazards = new Map();
           this.brokenWalls = new Set();
+          this.targets = [];
           this.runePosition = null;
           this.revision = 0;
           this.load(stages[0]);
@@ -540,6 +541,7 @@
               alterHistory: [],
               solidColliders: [],
               hazardColliders: [],
+              targets: [],
               rune: false,
               bridged: false,
               rubble: false
@@ -556,6 +558,13 @@
           this.frozenHazards = new Map();
           this.brokenWalls = new Set();
           this.revision = 0;
+          this.targets = (stage.arcaneTargets || [stage.rune]).map(([x, y], index) => ({
+            id: index,
+            x,
+            y,
+            kind: index === 0 ? "rune" : "arcane",
+            energized: false
+          }));
           this.runePosition = [...stage.rune];
           for (const [x, y, w, h, phase] of stage.platforms) {
             this.addCollider({ x, y, w, h, kind: phase === -1 ? "ground" : "stone", phase, solid: true });
@@ -566,7 +575,7 @@
           stage.hazards.forEach(([x, y, w, h, phase], index) => {
             this.hazards.push(this.addCollider({ x, y, w, h, kind: "lava", phase, hazard: true, index }));
           });
-          this.setRuneCell(this.runePosition, true);
+          for (const target of this.targets) this.attachTarget(target, true);
         }
 
         cellsFor(bounds) {
@@ -602,6 +611,8 @@
           const activeSolid = cell.solidColliders.find(collider => collider.active);
           if (cell.bridged) cell.type = "bridge";
           else if (cell.hazardColliders.some(collider => collider.frozen)) cell.type = "frozen";
+          else if (cell.targets.some(target => !target.energized)) cell.type = "arcaneTarget";
+          else if (cell.targets.length) cell.type = "energizedTarget";
           else if (cell.rune) cell.type = "rune";
           else if (cell.solidColliders.some(collider => collider.kind === "crackedWall" && collider.active)) cell.type = "crackedWall";
           else if (cell.hazard) cell.type = "lava";
@@ -697,6 +708,36 @@
           return true;
         }
 
+        get allTargetsEnergized() {
+          return this.targets.length > 0 && this.targets.every(target => target.energized);
+        }
+
+        get energizedTargetCount() {
+          return this.targets.filter(target => target.energized).length;
+        }
+
+        energizeTarget(target) {
+          if (target.energized) return false;
+          const tile = worldToTile(target.x, target.y);
+          this.mutateTile(tile.x, tile.y, "energize-target", () => { target.energized = true; });
+          return true;
+        }
+
+        energizeTargetsAt(tile) {
+          return this.targets.filter(target => {
+            const targetTile = worldToTile(target.x, target.y);
+            return !target.energized && targetTile.x === tile.x && targetTile.y === tile.y && this.energizeTarget(target);
+          });
+        }
+
+        energizeTargetsNear(x, y, radius) {
+          return this.targets.filter(target =>
+            !target.energized &&
+            Math.hypot(x - target.x, y - target.y) < radius &&
+            this.energizeTarget(target)
+          );
+        }
+
         update(dt) {
           for (const [index, timeLeft] of this.frozenHazards) {
             if (timeLeft > dt) {
@@ -713,19 +754,27 @@
           }
         }
 
-        setRuneCell(position, present) {
-          const tile = worldToTile(position[0], position[1]);
-          this.mutateTile(tile.x, tile.y, present ? "place-rune" : "move-rune", cell => { cell.rune = present; });
+        attachTarget(target, present) {
+          const tile = worldToTile(target.x, target.y);
+          this.mutateTile(tile.x, tile.y, present ? "place-target" : "move-target", cell => {
+            if (present && !cell.targets.includes(target)) cell.targets.push(target);
+            if (!present) cell.targets = cell.targets.filter(item => item !== target);
+            cell.rune = cell.targets.some(item => item.kind === "rune");
+          });
         }
 
         swapRune(target, newPosition) {
-          const runeTile = worldToTile(this.runePosition[0], this.runePosition[1]);
+          const rune = this.targets.find(item => item.kind === "rune");
+          if (!rune) return null;
+          const runeTile = worldToTile(rune.x, rune.y);
           if (runeTile.x !== target.x || runeTile.y !== target.y) return null;
-          const oldPosition = [...this.runePosition];
-          this.setRuneCell(oldPosition, false);
-          this.runePosition[0] = newPosition.x;
-          this.runePosition[1] = newPosition.y;
-          this.setRuneCell(this.runePosition, true);
+          const oldPosition = [rune.x, rune.y];
+          this.attachTarget(rune, false);
+          rune.x = newPosition.x;
+          rune.y = newPosition.y;
+          this.runePosition[0] = rune.x;
+          this.runePosition[1] = rune.y;
+          this.attachTarget(rune, true);
           return oldPosition;
         }
       }
@@ -733,7 +782,9 @@
       let state = "MENU";
       let level = 0;
       let realm = REALM.moon;
-      let runeTaken = false;
+      const STAGE_TIME_LIMIT = 90;
+      let stageTimeLeft = STAGE_TIME_LIMIT;
+      let loseReason = "";
       let levelTimer = 0;
       let elapsed = 0;
       let lastTime = 0;
@@ -750,7 +801,8 @@
       function startLevel() {
         player.reset(70, 430);
         realm = REALM.moon;
-        runeTaken = false;
+        stageTimeLeft = STAGE_TIME_LIMIT;
+        loseReason = "";
         particles = [];
         spellEffects = [];
         spellBolts = [];
@@ -827,19 +879,26 @@
           h: TILE_SIZE
         };
         const stage = stages[level];
-        let activated = false;
+        const energizedTargets = terrain.energizeTargetsAt(targetTile);
+        let activated = energizedTargets.length > 0;
+        if (activated) {
+          for (const target of energizedTargets) burst(target.x, target.y, spell.color, 16);
+          soundFX.play("activate");
+        }
         if (bolt.stance === 0) {
           const hazardIndex = terrain.hazards.findIndex(hazard => hazard.active && overlaps(targetBounds, hazard));
           if (hazardIndex >= 0) {
-            activated = terrain.bridgeHazard(hazardIndex, targetTile);
-            if (activated) soundFX.play("activate");
+            const bridged = terrain.bridgeHazard(hazardIndex, targetTile);
+            activated = bridged || activated;
+            if (bridged) soundFX.play("activate");
             const [x, y, w] = stage.hazards[hazardIndex];
             burst(x + w / 2, y, spell.color, 18);
           } else {
             const wallIndex = terrain.walls.findIndex(wall => wall.active && overlaps(targetBounds, wall));
             if (wallIndex >= 0) {
-              activated = terrain.breakWall(wallIndex);
-              if (activated) soundFX.play("shatter");
+              const broken = terrain.breakWall(wallIndex);
+              activated = broken || activated;
+              if (broken) soundFX.play("shatter");
               const [x, y, w, h] = stage.crackedWalls[wallIndex];
               burst(x + w / 2, y + h / 2, spell.color, 22);
             }
@@ -849,7 +908,7 @@
             if (hazard.active && overlaps(targetBounds, hazard)) activated = terrain.freezeHazard(index, 4) || activated;
           });
           if (activated) soundFX.play("activate");
-        } else if (!runeTaken) {
+        } else {
           const oldPosition = { x: player.x + player.w / 2, y: player.y + player.h / 2 };
           const runePosition = terrain.swapRune(targetTile, oldPosition);
           if (runePosition) {
@@ -883,6 +942,12 @@
           else active.push(bolt);
         }
         spellBolts = active;
+      }
+
+      function beginLevelClear() {
+        if (state !== "PLAYING" || !terrain.allTargetsEnergized) return;
+        levelTimer = 1.15;
+        setState("LEVEL_CLEAR");
       }
 
       function handleInput() {
@@ -921,11 +986,20 @@
         pulse += dt;
         handleInput();
         updateSpellBolts(dt);
+        if (state === "PLAYING" && terrain.allTargetsEnergized) beginLevelClear();
         screenShake = Math.max(0, screenShake - dt * 24);
         tileFlashes = tileFlashes.filter(flash => flash.life > 0);
         for (const flash of tileFlashes) flash.life -= dt;
         player.castTimer = Math.max(0, player.castTimer - dt);
         terrain.update(dt);
+        if (state === "PLAYING") {
+          stageTimeLeft -= dt;
+          if (stageTimeLeft <= 0) {
+            loseReason = "TIMEOUT";
+            setState("LOSE");
+            return;
+          }
+        }
         if (state === "LEVEL_CLEAR") {
           levelTimer -= dt;
           if (levelTimer <= 0) {
@@ -937,22 +1011,16 @@
 
         const stage = stages[level];
         if (!player.update(dt, input, terrain, realm)) {
+          loseReason = "HAZARD";
           setState("LOSE");
           return;
         }
-        const [runeX, runeY] = terrain.runePosition;
-        if (!runeTaken && Math.hypot(player.x + player.w / 2 - runeX, player.y + player.h / 2 - runeY) < 30) {
-          runeTaken = true;
-          burst(runeX, runeY, "#f4d77e", 24);
+        const activatedTargets = terrain.energizeTargetsNear(player.x + player.w / 2, player.y + player.h / 2, 30);
+        for (const target of activatedTargets) {
+          burst(target.x, target.y, "#f4d77e", 24);
           soundFX.play("activate");
         }
-        const [px, py] = stage.portal;
-        if (runeTaken && player.x + player.w > px && player.x < px + 48 && player.y + player.h > py && player.y < py + 62) {
-          burst(px + 24, py + 30, "#f4d77e", 30);
-          soundFX.play("activate");
-          levelTimer = 1.15;
-          setState("LEVEL_CLEAR");
-        }
+        if (terrain.allTargetsEnergized) beginLevelClear();
         particles = particles.filter(p => p.life > 0);
         for (const p of particles) {
           p.x += p.vx * dt;
@@ -1000,7 +1068,7 @@
           });
           this.drawBriarVines();
           this.drawPortal(stage.portal);
-          this.drawArcaneTarget(terrain.runePosition);
+          for (const target of terrain.targets) this.drawArcaneTarget(target);
           this.drawTileFlashes();
           this.drawSpellBolts();
           this.drawSpellEffects();
@@ -1009,10 +1077,13 @@
           if (state === "PLAYING" || state === "LEVEL_CLEAR") this.drawWizard();
           ctx.restore();
           if (state === "PLAYING" || state === "LEVEL_CLEAR") this.drawHud();
-          if (state === "MENU") this.drawOverlay("WIZARD SWITCH", "A fractured realm. One relic. Find your way through.", "PRESS ENTER OR CLICK TO BEGIN");
+          if (state === "MENU") this.drawOverlay("WIZARD SWITCH", "A fractured realm. Awaken its arcane targets.", "PRESS ENTER OR CLICK TO BEGIN");
           if (state === "LEVEL_CLEAR") this.drawOverlay("REALM CONQUERED", "The veil parts. Your journey continues...", "PREPARING NEXT CHAMBER");
-          if (state === "WIN") this.drawOverlay("THE VEIL IS MENDED", "All relics recovered. The realms are at peace.", "PRESS ENTER TO PLAY AGAIN");
-          if (state === "LOSE") this.drawOverlay("LOST TO THE VEIL", "The old magic claims another wandering soul.", "PRESS ENTER TO TRY AGAIN");
+          if (state === "WIN") this.drawOverlay("THE VEIL IS MENDED", "All targets energized. The realms are at peace.", "PRESS ENTER TO PLAY AGAIN");
+          if (state === "LOSE") {
+            const timeout = loseReason === "TIMEOUT";
+            this.drawOverlay(timeout ? "TIME EXPIRED" : "LOST TO THE VEIL", timeout ? "The chamber's magic has run out." : "An active hazard claims another wandering soul.", "PRESS ENTER TO TRY AGAIN");
+          }
         }
 
         drawBackground() {
@@ -1227,29 +1298,30 @@
           rect(x + 17, y + 35, 5, 3, "#d5c1a0");
         }
 
-        drawArcaneTarget([x, y]) {
-          if (runeTaken) return;
-          const bob = Math.sin(pulse * 3) * 5;
+        drawArcaneTarget(target) {
+          const { x, y, energized, id } = target;
+          const color = energized ? "#8dffc4" : SPELLS[id % SPELLS.length].color;
+          const bob = energized ? 0 : Math.sin(pulse * 3 + id) * 5;
           ctx.save();
           ctx.translate(Math.round(x), Math.round(y + bob));
           ctx.rotate(Math.PI / 4);
-          rect(-10, -10, 20, 20, "#715a38");
-          rect(-7, -7, 14, 14, "#f4d77e");
+          rect(-10, -10, 20, 20, energized ? "#39785a" : "#715a38");
+          rect(-7, -7, 14, 14, color);
           rect(-3, -3, 6, 6, "#fff4c4");
           ctx.restore();
-          ctx.globalAlpha = .22 + Math.sin(pulse * 4) * .08;
+          ctx.globalAlpha = energized ? .3 : .22 + Math.sin(pulse * 4 + id) * .08;
           ctx.beginPath();
           ctx.arc(x, y + bob, 25, 0, Math.PI * 2);
-          ctx.fillStyle = "#ffdf8a";
+          ctx.fillStyle = color;
           ctx.fill();
           ctx.globalAlpha = 1;
-          ctx.strokeStyle = "#f4d77e";
+          ctx.strokeStyle = color;
           ctx.lineWidth = 2;
           ctx.strokeRect(x - 17, y + bob - 17, 34, 34);
         }
 
         drawPortal([x, y]) {
-          const ready = runeTaken;
+          const ready = terrain.allTargetsEnergized;
           rect(x, y, 48, 62, ready ? "#e8cb7c" : "#655d67");
           rect(x + 7, y + 8, 34, 54, "#1a1826");
           rect(x + 13, y + 15, 22, 47, ready ? "#b894ff" : "#49424f");
@@ -1265,7 +1337,9 @@
           const { tile, facingTile } = player;
           rect(18, 16, 340, 80, "#0b0c16cc");
           text(stages[level].name, 34, 35, 14, "#eadab2", "left");
-          text(`RELIC ${runeTaken ? "CLAIMED" : "MISSING"}   ·   ${level + 1} / ${stages.length}`, 34, 56, 12, runeTaken ? "#f4d77e" : "#aaa1b1", "left");
+          const targetsReady = terrain.energizedTargetCount === terrain.targets.length;
+          const timerColor = stageTimeLeft < 15 ? "#ff8c70" : "#aaa1b1";
+          text(`TARGETS ${terrain.energizedTargetCount}/${terrain.targets.length}   ·   ${level + 1} / ${stages.length}   ·   ${Math.ceil(stageTimeLeft)}s`, 34, 56, 11, targetsReady ? "#8dffc4" : timerColor, "left");
           const cooldown = player.stanceCooldown > 0 ? `${player.stanceCooldown.toFixed(1)}s` : "READY";
           text(`${SPELLS[selectedSpell].name} · F${facingTile.x + 1},${facingTile.y + 1} · ${cooldown}`, 34, 78, 10, SPELLS[selectedSpell].color, "left");
           rect(778, 16, 164, 52, "#0b0c16cc");
