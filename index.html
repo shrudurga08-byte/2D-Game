@@ -536,6 +536,31 @@
           allowedSpells: [0, 1, 2],
           portal: [860, 386],
           hazards: [[170, 456, 48, 22, 1], [560, 456, 48, 22, 0]]
+        },
+        {
+          name: "THE EMBER TETHER",
+          spawnPoint: { x: 70, y: 430 },
+          timeLimit: 120,
+          tileMap: {
+            platforms: [
+              [0, 478, 960, 62, -1],
+              [100, 390, 170, 18, 0],
+              [390, 320, 180, 18, -1],
+              [690, 390, 170, 18, 1]
+            ]
+          },
+          targets: [[185, 352], [775, 352]],
+          targetSync: { targetIds: [0, 1], window: 10 },
+          allowedSpells: [0, 1, 2],
+          portal: [860, 402],
+          hazards: [],
+          wisps: [
+            { x: 360, y: 426, w: 26, h: 24, minX: 310, maxX: 640, speed: 82 }
+          ],
+          geysers: [
+            { x: 292, baseY: 478, w: 42, height: 96, cycle: 3.8, activeFor: 1.2, offset: 0.5 },
+            { x: 612, baseY: 478, w: 48, height: 112, cycle: 4.4, activeFor: 1.25, offset: 2.1 }
+          ]
         }
       ];
 
@@ -581,6 +606,9 @@
           this.bridges = new Map();
           this.frozenHazards = new Map();
           this.brokenWalls = new Set();
+          this.wisps = [];
+          this.geysers = [];
+          this.targetSync = null;
           this.revision = 0;
           this.targets = stage.targets.map(([x, y], index) => ({
             id: index,
@@ -589,6 +617,24 @@
             kind: index === 0 ? "rune" : "arcane",
             energized: false
           }));
+          this.targetSync = stage.targetSync
+            ? { ...stage.targetSync, targetIds: [...stage.targetSync.targetIds], remaining: 0 }
+            : null;
+          this.wisps = (stage.wisps || []).map(wisp => ({
+            ...wisp,
+            direction: 1,
+            frozen: false,
+            frozenFor: 0
+          }));
+          this.geysers = (stage.geysers || []).map(geyser => {
+            const cycleTime = (geyser.offset || 0) % geyser.cycle;
+            return {
+              ...geyser,
+              cycleTime,
+              capped: false,
+              active: cycleTime < geyser.activeFor
+            };
+          });
           this.runePosition = [...stage.targets[0]];
           for (const [x, y, w, h, phase] of stage.tileMap.platforms) {
             this.addCollider({ x, y, w, h, kind: phase === -1 ? "ground" : "stone", phase, solid: true });
@@ -679,7 +725,16 @@
         }
 
         getHazardColliders(bounds, realm) {
-          return this.query(bounds, "hazard", collider => collider.phase === -1 || collider.phase === realm);
+          const staticHazards = this.query(bounds, "hazard", collider => collider.phase === -1 || collider.phase === realm);
+          const movingHazards = this.wisps.filter(wisp => !wisp.frozen && overlaps(bounds, wisp));
+          const activeGeysers = this.geysers
+            .filter(geyser => geyser.active && overlaps(bounds, this.geyserBounds(geyser)))
+            .map(geyser => this.geyserBounds(geyser));
+          return [...staticHazards, ...movingHazards, ...activeGeysers];
+        }
+
+        geyserBounds(geyser) {
+          return { x: geyser.x, y: geyser.baseY - geyser.height, w: geyser.w, h: geyser.height };
         }
 
         tileBounds(tile) {
@@ -767,6 +822,20 @@
           return true;
         }
 
+        freezeWisp(wisp, duration) {
+          if (!this.wisps.includes(wisp) || wisp.frozen) return false;
+          wisp.frozen = true;
+          wisp.frozenFor = duration;
+          return true;
+        }
+
+        capGeyser(geyser) {
+          if (!this.geysers.includes(geyser) || geyser.capped) return false;
+          geyser.capped = true;
+          geyser.active = false;
+          return true;
+        }
+
         freezeHazard(index, duration) {
           const hazard = this.hazards[index];
           if (!hazard || !hazard.active) return false;
@@ -802,6 +871,12 @@
           if (target.energized) return false;
           const tile = worldToTile(target.x, target.y);
           this.mutateTile(tile.x, tile.y, "energize-target", () => { target.energized = true; });
+          if (this.targetSync && this.targetSync.targetIds.includes(target.id)) {
+            const energizedInGroup = this.targetSync.targetIds
+              .map(id => this.targets.find(item => item.id === id))
+              .filter(item => item && item.energized).length;
+            if (energizedInGroup === 1) this.targetSync.remaining = this.targetSync.window;
+          }
           return true;
         }
 
@@ -832,6 +907,41 @@
             hazard.frozen = false;
             for (const entry of hazard.cells) {
               this.mutateTile(entry.x, entry.y, "thaw-hazard", cell => { cell.hazard = true; });
+            }
+          }
+          for (const wisp of this.wisps) {
+            if (wisp.frozen) {
+              wisp.frozenFor -= dt;
+              if (wisp.frozenFor <= 0) {
+                wisp.frozen = false;
+                wisp.frozenFor = 0;
+              }
+              continue;
+            }
+            wisp.x += wisp.direction * wisp.speed * dt;
+            if (wisp.x <= wisp.minX || wisp.x + wisp.w >= wisp.maxX) {
+              wisp.x = Math.max(wisp.minX, Math.min(wisp.maxX - wisp.w, wisp.x));
+              wisp.direction *= -1;
+            }
+          }
+          for (const geyser of this.geysers) {
+            geyser.cycleTime = (geyser.cycleTime + dt) % geyser.cycle;
+            geyser.active = !geyser.capped && geyser.cycleTime < geyser.activeFor;
+          }
+          if (this.targetSync) {
+            const synced = this.targetSync.targetIds
+              .map(id => this.targets.find(target => target.id === id))
+              .filter(target => target && target.energized);
+            if (synced.length === 0 || synced.length === this.targetSync.targetIds.length) {
+              this.targetSync.remaining = 0;
+            } else {
+              this.targetSync.remaining = Math.max(0, this.targetSync.remaining - dt);
+              if (this.targetSync.remaining === 0) {
+                for (const target of synced) {
+                  const tile = worldToTile(target.x, target.y);
+                  this.mutateTile(tile.x, tile.y, "sync-window-expired", () => { target.energized = false; });
+                }
+              }
             }
           }
         }
@@ -899,6 +1009,12 @@
         if (!Array.isArray(config.allowedSpells) || config.allowedSpells.length === 0 ||
             config.allowedSpells.some(spell => !Number.isInteger(spell) || spell < 0 || spell >= SPELLS.length)) {
           throw new Error(`Level ${index} must allow at least one valid spell`);
+        }
+        if (config.targetSync &&
+            (!Array.isArray(config.targetSync.targetIds) || config.targetSync.targetIds.length < 2 ||
+             config.targetSync.targetIds.some(id => !Number.isInteger(id) || id < 0 || id >= config.targets.length) ||
+             !Number.isFinite(config.targetSync.window) || config.targetSync.window <= 0)) {
+          throw new Error(`Level ${index} has an invalid target sync configuration`);
         }
         level = index;
         player.reset(config.spawnPoint.x, config.spawnPoint.y);
@@ -1046,6 +1162,18 @@
         } else if (!blocked && bolt.stance === 1) {
           terrain.hazards.forEach((hazard, index) => {
             if (hazard.active && overlaps(targetBounds, hazard) && terrain.freezeHazard(index, 4)) {
+              terrainAlterations++;
+              activated = true;
+            }
+          });
+          terrain.wisps.forEach(wisp => {
+            if (overlaps(targetBounds, wisp) && terrain.freezeWisp(wisp, 4)) {
+              terrainAlterations++;
+              activated = true;
+            }
+          });
+          terrain.geysers.forEach(geyser => {
+            if (overlaps(targetBounds, terrain.geyserBounds(geyser)) && terrain.capGeyser(geyser)) {
               terrainAlterations++;
               activated = true;
             }
@@ -1215,9 +1343,11 @@
             else if (terrain.frozenHazards.has(index)) this.drawFrozenHazard(hazard);
             else if (hazard[4] === -1 || hazard[4] === realm) this.drawChasm(hazard);
           });
+          this.drawDynamicHazards();
           this.drawBriarVines();
           this.drawPuzzleGuide();
           this.drawPortal(stage.portal);
+          this.drawTargetTether();
           for (const target of terrain.targets) this.drawArcaneTarget(target);
           this.drawTileFlashes();
           this.drawSpellBolts();
@@ -1387,6 +1517,89 @@
           }
         }
 
+        drawDynamicHazards() {
+          for (const geyser of terrain.geysers) {
+            const warning = !geyser.capped && !geyser.active && geyser.cycleTime > geyser.cycle - .75;
+            rect(geyser.x - 5, geyser.baseY - 5, geyser.w + 10, 8, "#3b3033");
+            rect(geyser.x, geyser.baseY - 7, geyser.w, 5, geyser.capped ? "#8de5f0" : "#b66b4b");
+            if (geyser.capped) {
+              rect(geyser.x + 3, geyser.baseY - 12, geyser.w - 6, 6, "#79dce8");
+              rect(geyser.x + geyser.w / 2 - 3, geyser.baseY - 19, 6, 8, "#c8ffff");
+            } else if (geyser.active) {
+              const bounds = terrain.geyserBounds(geyser);
+              ctx.globalAlpha = .35;
+              rect(bounds.x - 5, bounds.y, bounds.w + 10, bounds.h, "#ff6d3d");
+              ctx.globalAlpha = 1;
+              for (let flame = 0; flame < 3; flame++) {
+                const width = geyser.w - flame * 10;
+                const x = geyser.x + (geyser.w - width) / 2;
+                const height = bounds.h * (1 - flame * .18);
+                rect(x, geyser.baseY - height, width, height, ["#e54e32", "#ff9148", "#ffd278"][flame]);
+              }
+              rect(geyser.x + geyser.w / 2 - 3, bounds.y + 8, 6, Math.max(4, bounds.h - 14), "#fff0a3");
+            } else if (warning) {
+              ctx.globalAlpha = .45 + Math.sin(pulse * 16) * .2;
+              rect(geyser.x + 4, geyser.baseY - 12, geyser.w - 8, 5, "#ffad59");
+              ctx.globalAlpha = 1;
+            }
+          }
+          for (const wisp of terrain.wisps) {
+            const cx = wisp.x + wisp.w / 2;
+            const cy = wisp.y + wisp.h / 2;
+            const color = wisp.frozen ? "#a5f5ff" : "#ff9c4c";
+            ctx.save();
+            ctx.shadowColor = color;
+            ctx.shadowBlur = wisp.frozen ? 8 : 13;
+            ctx.fillStyle = wisp.frozen ? "#70d7e8" : "#e55736";
+            ctx.beginPath();
+            ctx.arc(cx, cy, wisp.frozen ? 13 : 11 + Math.sin(pulse * 9) * 1.5, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.shadowBlur = 0;
+            rect(cx - 5, cy - 3, 3, 3, "#fff1bd");
+            rect(cx + 2, cy - 3, 3, 3, "#fff1bd");
+            rect(cx - 3, cy + 3, 6, 2, wisp.frozen ? "#eaffff" : "#ffdc8d");
+            if (wisp.frozen) {
+              ctx.strokeStyle = "#d4ffff";
+              ctx.lineWidth = 2;
+              ctx.strokeRect(wisp.x - 2, wisp.y - 2, wisp.w + 4, wisp.h + 4);
+            } else {
+              rect(wisp.direction > 0 ? wisp.x - 8 : wisp.x + wisp.w, cy - 2, 8, 4, "#ff663f");
+            }
+            ctx.restore();
+          }
+        }
+
+        drawTargetTether() {
+          if (!terrain.targetSync) return;
+          const targets = terrain.targetSync.targetIds
+            .map(id => terrain.targets.find(target => target.id === id))
+            .filter(Boolean);
+          if (targets.length < 2) return;
+          const [first, second] = targets;
+          const progress = targets.filter(target => target.energized).length / targets.length;
+          const endX = first.x + (second.x - first.x) * progress;
+          const endY = first.y + (second.y - first.y) * progress;
+          ctx.save();
+          ctx.lineCap = "round";
+          ctx.strokeStyle = "#534866";
+          ctx.lineWidth = 5;
+          ctx.beginPath();
+          ctx.moveTo(first.x, first.y);
+          ctx.lineTo(second.x, second.y);
+          ctx.stroke();
+          if (progress > 0) {
+            ctx.strokeStyle = "#a7f5ff";
+            ctx.shadowColor = "#7deaff";
+            ctx.shadowBlur = 13;
+            ctx.lineWidth = 4;
+            ctx.beginPath();
+            ctx.moveTo(first.x, first.y);
+            ctx.lineTo(endX, endY);
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+
         drawCrackedWalls(walls) {
           walls.forEach(([x, y, w, h], index) => {
             if (terrain.brokenWalls.has(index)) return;
@@ -1486,7 +1699,8 @@
 
         drawHud() {
           const { facingTile } = player;
-          rect(18, 16, 390, 100, "#0b0c16cc");
+          const sync = terrain.targetSync;
+          rect(18, 16, 390, sync ? 130 : 100, "#0b0c16cc");
           text(levels[level].name, 34, 35, 14, "#eadab2", "left");
           text(`SCORE ${score}`, 390, 35, 13, "#f4d77e", "right");
           const targetsReady = terrain.energizedTargetCount === terrain.targets.length;
@@ -1494,7 +1708,24 @@
           text(`TARGETS ${terrain.energizedTargetCount}/${terrain.targets.length}   ·   ${level + 1} / ${levels.length}   ·   ${Math.ceil(stageTimeLeft)}s`, 34, 56, 11, targetsReady ? "#8dffc4" : timerColor, "left");
           const cooldown = player.spellCooldown > 0 ? `${player.spellCooldown.toFixed(1)}s` : "READY";
           text(`${SPELLS[selectedSpell].name} · F${facingTile.x + 1},${facingTile.y + 1} · ${cooldown}`, 34, 78, 10, SPELLS[selectedSpell].color, "left");
-          if (level === 0) text("EARTH: BREAK 1-TILE DOOR → BRIDGE OR VOID SWAP", 34, 99, 9, "#d5c6a9", "left");
+          if (sync) {
+            const synced = sync.targetIds.filter(id => terrain.targets.some(target => target.id === id && target.energized)).length;
+            const progress = synced / sync.targetIds.length;
+            const timer = synced === 0 ? `READY · ${sync.window}s` : synced === sync.targetIds.length ? "LINKED" : `${sync.remaining.toFixed(1)}s LEFT`;
+            text(`DUAL TARGET SYNC · ${timer}`, 34, 96, 10, "#a7f5ff", "left");
+            rect(34, 105, 320, 7, "#343043");
+            if (progress > 0) {
+              ctx.save();
+              ctx.shadowColor = "#7deaff";
+              ctx.shadowBlur = 9;
+              rect(34, 105, 320 * progress, 7, "#a7f5ff");
+              ctx.restore();
+            }
+            text(`${synced}/${sync.targetIds.length}`, 390, 109, 9, "#d7fbff", "right");
+            text("FROST: WISPS 4s · CAP GEYSERS", 34, 125, 9, "#b8e9ee", "left");
+          } else if (level === 0) {
+            text("EARTH: BREAK 1-TILE DOOR → BRIDGE OR VOID SWAP", 34, 99, 9, "#d5c6a9", "left");
+          }
           rect(778, 16, 164, 52, "#0b0c16cc");
           rect(791, 29, 18, 18, realm === REALM.ember ? "#ff9b59" : "#b9a2ff");
           text(realm === REALM.ember ? "EMBER REALM" : "MOON REALM", 820, 39, 12, "#eee5cf", "left");
