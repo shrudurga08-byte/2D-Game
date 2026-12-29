@@ -918,6 +918,11 @@
         input.clear();
       }
 
+      function resetGame() {
+        score = 0;
+        loadLevel(0);
+      }
+
       function setState(next) {
         if (next !== state && next === "WIN") soundFX.play("win");
         if (next !== state && next === "LOSE") soundFX.play("defeat");
@@ -1096,9 +1101,7 @@
 
       function handleInput() {
         if (input.wasPressed("KeyR")) {
-          if (state === "MENU" || state === "WIN") level = 0;
-          score = 0;
-          loadLevel(level);
+          resetGame();
           return;
         }
         if (input.wasPressed("Enter")) activate();
@@ -1695,9 +1698,7 @@
 
       function activate() {
         if (state === "MENU" || state === "LOSE") {
-          level = 0;
-          score = 0;
-          loadLevel(0);
+          resetGame();
         } else if (state === "WIN") {
           level = 0;
           setState("MENU");
